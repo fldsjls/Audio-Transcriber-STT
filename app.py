@@ -1,0 +1,1073 @@
+"""
+Audio Transcriber STT — App de escritorio para transcribir audio, video y URLs
+(YouTube y +1000 sitios) con faster-whisper local, y resumir por trozos usando
+CLIs headless (claude / codex / opencode).
+
+Ejecutar:  python app.py
+"""
+import os
+import sys
+import queue
+import threading
+import traceback
+import webbrowser
+
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
+
+from ui import theme as T
+from ui.widgets import PreviewCard
+from ui.skeleton import SkeletonPreview
+from ui.history_panel import HistoryPanel
+from ui import mdview
+from ui import transcript_view
+from core import downloader, exporters, media_meta, history
+from core.transcriber import Transcriber, AVAILABLE_MODELS, gpu_available
+from core import summarizer
+
+APP_TITLE = "Audio Transcriber STT"
+AUDIO_EXTS = [("Audio", "*.mp3 *.wav *.m4a *.flac *.ogg *.opus *.aac *.wma"), ("Todos", "*.*")]
+VIDEO_EXTS = [("Video", "*.mp4 *.mkv *.mov *.avi *.webm *.flv *.wmv *.m4v"), ("Todos", "*.*")]
+
+LANGUAGES = {
+    "Auto (detectar)": None, "Espanol": "es", "Ingles": "en", "Portugues": "pt",
+    "Frances": "fr", "Aleman": "de", "Italiano": "it", "Japones": "ja",
+}
+DEVICES = {"Auto": "auto", "GPU (CUDA)": "cuda", "CPU": "cpu"}
+DETAILS = {"Breve": "breve", "Detallado": "detallado", "Apuntes completos": "apuntes"}
+
+_QA_PROMPT = """Eres un asistente que responde preguntas SOBRE la transcripcion de un audio/video.
+
+Reglas:
+- Responde en espanol, claro y concreto.
+- Basate UNICAMENTE en la transcripcion. Si la respuesta no esta en ella, dilo explicitamente.
+- Cuando sea util, cita el momento entre corchetes [mm:ss] de donde sale la informacion.
+- No inventes datos.
+
+--- TRANSCRIPCION (con timestamps) ---
+{transcript}
+--- FIN ---
+
+PREGUNTA: {question}"""
+
+
+class TranscriberApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        T.init_appearance()
+        self.title(APP_TITLE)
+        self.geometry("1240x780")
+        self.minsize(1060, 660)
+        self.configure(fg_color=T.BG)
+
+        # Estado
+        self.mode = "URL"
+        self.source_path = None       # archivo local
+        self.fetched_url = None       # ultima URL con preview cargado
+        self.meta = None              # dict de fetch_info
+        self.transcriber = Transcriber()
+        self.result = None            # dict de transcripcion
+        self.summary_md = None
+        self.busy = False
+        self.cancel_flag = False
+        self._prog_mode = "determinate"
+        self._current_cover = None     # PIL.Image de la caratula/thumbnail actual (para historial)
+        self._sidebar_open = False
+        self._source_ref = None        # ("url"|"video"|"audio", ruta_o_url) para "ver el momento"
+        self._chat = []                # historial de Q&A: [(role, text)]
+        self._chat_busy = False
+        self.out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+        os.makedirs(self.out_dir, exist_ok=True)
+
+        # Cola thread-safe: los hilos worker encolan actualizaciones de UI y el hilo
+        # principal las ejecuta en el poller (_drain_ui). Tkinter NO es thread-safe.
+        self._ui_queue = queue.Queue()
+        # Coalescing de actualizaciones de alta frecuencia (streaming + progreso):
+        # el worker acumula aqui y el hilo principal vuelca una sola vez por tick,
+        # evitando congelar la UI en audios largos (miles de segmentos).
+        self._stream_pending = []      # fragmentos de transcripcion en vivo
+        self._pending_progress = None  # ultima (fraccion, status)
+
+        self._build()
+        self._set_mode("URL")
+        self.after(50, self._drain_ui)
+        self.after(200, self._autopaste_url)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------------- construccion de UI ----------------
+    def _build(self):
+        # col0 = sidebar historial (colapsable) · col1 = panel · col2 = salida
+        self.grid_columnconfigure(0, weight=0, minsize=0)
+        self.grid_columnconfigure(1, weight=0, minsize=500)
+        self.grid_columnconfigure(2, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Header
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, columnspan=3, sticky="we", padx=T.PAD, pady=(T.PAD, 6))
+        header.grid_columnconfigure(1, weight=1)
+        self.btn_history = ctk.CTkButton(
+            header, text="☰  Historial", width=120, height=34, font=T.font(12, "bold"),
+            fg_color=T.SURFACE, hover_color=T.MUTED, command=self._toggle_history)
+        self.btn_history.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 12))
+        ctk.CTkLabel(header, text="Audio Transcriber", font=T.font(22, "bold"),
+                     text_color=T.FG).grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(header, text="audio · video · YouTube  →  transcripcion + resumen",
+                     font=T.font(12), text_color=T.FG_MUTED).grid(row=1, column=1, sticky="w")
+        dev = "GPU (CUDA)" if gpu_available() else "CPU"
+        self.device_badge = ctk.CTkLabel(
+            header, text=f"  ● {dev}  ", font=T.font(12, "bold"),
+            fg_color=T.SURFACE, corner_radius=8,
+            text_color=T.ACCENT if gpu_available() else T.WARN,
+        )
+        self.device_badge.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 4))
+
+        # Sidebar de historial (oculto por defecto)
+        self.sidebar = HistoryPanel(self, on_open=self._open_history, on_delete=lambda _id: None)
+        self.sidebar.grid(row=1, column=0, sticky="nsew", padx=(T.PAD, 8), pady=(0, T.PAD))
+        self.sidebar.grid_remove()
+
+        self._build_left()
+        self._build_right()
+
+    def _build_left(self):
+        left = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        left.grid(row=1, column=1, sticky="nsew", padx=(T.PAD, 8), pady=(0, T.PAD))
+        left.grid_columnconfigure(0, weight=1)
+        r = 0
+
+        # Selector de modo
+        self.mode_seg = ctk.CTkSegmentedButton(
+            left, values=["Audio", "Video", "URL"], command=self._set_mode,
+            font=T.font(13, "bold"), selected_color=T.ACCENT, selected_hover_color=T.ACCENT_HOV,
+            unselected_color=T.SURFACE, unselected_hover_color=T.MUTED,
+            fg_color=T.SURFACE, text_color=T.FG, height=36,
+        )
+        self.mode_seg.set("URL")
+        self.mode_seg.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
+
+        # Entrada
+        in_frame = ctk.CTkFrame(left, fg_color="transparent")
+        in_frame.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
+        in_frame.grid_columnconfigure(0, weight=1)
+        self.input_entry = ctk.CTkEntry(
+            in_frame, font=T.font(13), height=40, fg_color=T.MUTED, border_color=T.BORDER,
+            placeholder_text="Pega una URL (YouTube, etc.)",
+        )
+        self.input_entry.grid(row=0, column=0, sticky="we", padx=(0, 8))
+        self.input_entry.bind("<Return>", lambda e: self._primary_input_action())
+        self.input_btn = ctk.CTkButton(
+            in_frame, text="Cargar", width=110, height=40, font=T.font(13, "bold"),
+            fg_color=T.SURFACE_2, hover_color=T.MUTED, command=self._primary_input_action,
+        )
+        self.input_btn.grid(row=0, column=1)
+
+        # Preview (contenedor que conmuta skeleton <-> tarjeta)
+        self.preview_holder = ctk.CTkFrame(left, fg_color="transparent")
+        self.preview_holder.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
+        self.preview_holder.grid_columnconfigure(0, weight=1)
+        self.preview = PreviewCard(self.preview_holder)
+        self.skeleton = SkeletonPreview(self.preview_holder)
+        self.preview.grid(row=0, column=0, sticky="we")
+
+        # Opciones
+        opt = ctk.CTkFrame(left, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        opt.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
+        opt.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(opt, text="Opciones", font=T.font(14, "bold"), text_color=T.FG).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=T.PAD, pady=(T.PAD, 6))
+
+        self.model_var = ctk.StringVar(value="large-v3")
+        self.lang_var = ctk.StringVar(value="Auto (detectar)")
+        self.device_var = ctk.StringVar(value="Auto")
+        self._opt_row(opt, 1, "Modelo STT", self.model_var, AVAILABLE_MODELS)
+        self._opt_row(opt, 2, "Idioma", self.lang_var, list(LANGUAGES.keys()))
+        self._opt_row(opt, 3, "Dispositivo", self.device_var, list(DEVICES.keys()))
+
+        # Resumen
+        sum_row = ctk.CTkFrame(opt, fg_color="transparent")
+        sum_row.grid(row=4, column=0, columnspan=2, sticky="we", padx=T.PAD, pady=(6, 4))
+        sum_row.grid_columnconfigure(1, weight=1)
+        self.summarize_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(sum_row, text="Generar resumen", variable=self.summarize_var,
+                      font=T.font(13), progress_color=T.ACCENT,
+                      command=self._toggle_engine).grid(row=0, column=0, sticky="w")
+        self.engine_var = ctk.StringVar(value="claude")
+        self.engine_menu = ctk.CTkOptionMenu(
+            sum_row, values=summarizer.ENGINES, variable=self.engine_var, width=140,
+            font=T.font(12), fg_color=T.MUTED, button_color=T.SURFACE_2,
+            button_hover_color=T.BORDER, dropdown_fg_color=T.SURFACE,
+        )
+        self.engine_menu.grid(row=0, column=1, sticky="e")
+
+        # Nivel de detalle del resumen
+        ctk.CTkLabel(sum_row, text="Detalle", font=T.font(12), text_color=T.FG_MUTED).grid(
+            row=1, column=0, sticky="w", pady=(8, 0))
+        self.detail_var = ctk.StringVar(value="Detallado")
+        self.detail_menu = ctk.CTkOptionMenu(
+            sum_row, values=list(DETAILS.keys()), variable=self.detail_var, width=180,
+            font=T.font(12), fg_color=T.MUTED, button_color=T.SURFACE_2,
+            button_hover_color=T.BORDER, dropdown_fg_color=T.SURFACE,
+        )
+        self.detail_menu.grid(row=1, column=1, sticky="e", pady=(8, 0))
+        ctk.CTkLabel(opt, text="", height=2).grid(row=5, column=0)
+
+        # Acciones
+        act = ctk.CTkFrame(left, fg_color="transparent")
+        act.grid(row=r, column=0, sticky="we", pady=(2, 0)); r += 1
+        act.grid_columnconfigure((0, 1), weight=1)
+        self.btn_transcribe = ctk.CTkButton(
+            act, text="Transcribir", height=46, font=T.font(14, "bold"),
+            fg_color=T.SURFACE_2, hover_color=T.MUTED,
+            command=lambda: self._start(do_summary=False))
+        self.btn_transcribe.grid(row=0, column=0, sticky="we", padx=(0, 6))
+        self.btn_full = ctk.CTkButton(
+            act, text="Transcribir + Resumir", height=46, font=T.font(14, "bold"),
+            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG,
+            command=lambda: self._start(do_summary=True))
+        self.btn_full.grid(row=0, column=1, sticky="we", padx=(6, 0))
+        self.btn_cancel = ctk.CTkButton(
+            act, text="Cancelar", height=46, font=T.font(13, "bold"),
+            fg_color=T.DANGER, hover_color="#B91C1C", command=self._cancel)
+
+    def _opt_row(self, parent, row, label, var, values):
+        ctk.CTkLabel(parent, text=label, font=T.font(13), text_color=T.FG_MUTED).grid(
+            row=row, column=0, sticky="w", padx=(T.PAD, 8), pady=4)
+        ctk.CTkOptionMenu(
+            parent, values=values, variable=var, font=T.font(12), width=220,
+            fg_color=T.MUTED, button_color=T.SURFACE_2, button_hover_color=T.BORDER,
+            dropdown_fg_color=T.SURFACE, dropdown_hover_color=T.MUTED,
+        ).grid(row=row, column=1, sticky="e", padx=(0, T.PAD), pady=4)
+
+    def _build_right(self):
+        right = ctk.CTkFrame(self, fg_color="transparent")
+        right.grid(row=1, column=2, sticky="nsew", padx=(8, T.PAD), pady=(0, T.PAD))
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(2, weight=1)
+
+        # Progreso
+        prog = ctk.CTkFrame(right, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        prog.grid(row=0, column=0, sticky="we", pady=(0, T.GAP))
+        prog.grid_columnconfigure(0, weight=1)
+        self.stage_label = ctk.CTkLabel(prog, text="Listo.", font=T.font(13, "bold"),
+                                        text_color=T.FG, anchor="w")
+        self.stage_label.grid(row=0, column=0, sticky="we", padx=T.PAD, pady=(T.PAD, 4))
+        self.progress = ctk.CTkProgressBar(prog, height=10, progress_color=T.ACCENT,
+                                           fg_color=T.MUTED)
+        self.progress.grid(row=1, column=0, sticky="we", padx=T.PAD, pady=(0, T.PAD))
+        self.progress.set(0)
+
+        # Buscador (opera sobre la pestaña activa)
+        search = ctk.CTkFrame(right, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        search.grid(row=1, column=0, sticky="we", pady=(0, T.GAP))
+        search.grid_columnconfigure(0, weight=1)
+        self.search_entry = ctk.CTkEntry(
+            search, placeholder_text="🔍  Buscar en la pestaña activa...",
+            font=T.font(12), height=34, fg_color=T.MUTED, border_color=T.BORDER)
+        self.search_entry.grid(row=0, column=0, sticky="we", padx=(T.PAD, 8), pady=8)
+        self.search_entry.bind("<Return>", lambda e: self._search_next())
+        self.search_entry.bind("<KeyRelease>", self._search_key)
+        self.search_count = ctk.CTkLabel(search, text="", font=T.font(11),
+                                         text_color=T.FG_MUTED, width=54)
+        self.search_count.grid(row=0, column=1, padx=2)
+        ctk.CTkButton(search, text="▲", width=34, height=34, command=self._search_prev,
+                      fg_color=T.SURFACE_2, hover_color=T.MUTED).grid(row=0, column=2, padx=2, pady=8)
+        ctk.CTkButton(search, text="▼", width=34, height=34, command=self._search_next,
+                      fg_color=T.SURFACE_2, hover_color=T.MUTED).grid(
+            row=0, column=3, padx=(2, T.PAD), pady=8)
+
+        # Tabs de salida
+        self.tabs = ctk.CTkTabview(
+            right, fg_color=T.SURFACE, segmented_button_selected_color=T.ACCENT,
+            segmented_button_selected_hover_color=T.ACCENT_HOV,
+            segmented_button_unselected_color=T.SURFACE, text_color=T.FG,
+        )
+        self.tabs.grid(row=2, column=0, sticky="nsew")
+        for name in ("Transcripcion", "Resumen", "Preguntar", "Registro"):
+            self.tabs.add(name)
+        self.txt_transcript = self._make_textbox(self.tabs.tab("Transcripcion"))
+        self.txt_summary = self._make_textbox(self.tabs.tab("Resumen"))
+        self.txt_log = self._make_textbox(self.tabs.tab("Registro"), mono=True)
+        self._build_chat_tab(self.tabs.tab("Preguntar"))
+        self._search = {
+            "Transcripcion": transcript_view.SearchController(self.txt_transcript),
+            "Resumen": transcript_view.SearchController(self.txt_summary),
+            "Registro": transcript_view.SearchController(self.txt_log),
+        }
+
+        # Exportar
+        exp = ctk.CTkFrame(right, fg_color="transparent")
+        exp.grid(row=3, column=0, sticky="we", pady=(T.GAP, 0))
+        for i in range(6):
+            exp.grid_columnconfigure(i, weight=1)
+        specs = [
+            ("Texto .txt", lambda: self._export("txt")),
+            ("Subtitulos .srt", lambda: self._export("srt")),
+            ("Resumen .md", lambda: self._export("md")),
+            ("Resumen .pdf", lambda: self._export("pdf")),
+            ("Copiar", self._copy_active),
+            ("Abrir carpeta", self._open_out_dir),
+        ]
+        for i, (label, cmd) in enumerate(specs):
+            ctk.CTkButton(exp, text=label, height=34, font=T.font(12),
+                          fg_color=T.SURFACE, hover_color=T.MUTED, command=cmd).grid(
+                row=0, column=i, sticky="we", padx=3)
+
+    def _build_chat_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+        fam = T._pick_font_family()
+        self.txt_chat = ctk.CTkTextbox(tab, font=ctk.CTkFont(family=fam, size=12), wrap="word",
+                                       fg_color=T.BG, text_color=T.FG, border_width=0, undo=False)
+        self.txt_chat.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=6, pady=6)
+        self.txt_chat.configure(state="disabled")
+
+        inp = ctk.CTkFrame(tab, fg_color="transparent")
+        inp.grid(row=1, column=0, sticky="we", padx=6, pady=(0, 6))
+        inp.grid_columnconfigure(0, weight=1)
+        self.chat_entry = ctk.CTkEntry(
+            inp, placeholder_text="Pregunta sobre el video (ej: ¿qué herramientas mencionó?)...",
+            font=T.font(12), height=38, fg_color=T.MUTED, border_color=T.BORDER)
+        self.chat_entry.grid(row=0, column=0, sticky="we", padx=(0, 8))
+        self.chat_entry.bind("<Return>", lambda e: self._chat_send())
+        self.chat_send_btn = ctk.CTkButton(
+            inp, text="Preguntar", width=110, height=38, font=T.font(13, "bold"),
+            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG,
+            command=self._chat_send)
+        self.chat_send_btn.grid(row=0, column=1)
+        self._render_chat()
+
+    def _make_textbox(self, parent, mono=False):
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
+        fam = "Consolas" if mono else T._pick_font_family()
+        # undo=False evita construir la pila de undo en cada insercion (mas rapido
+        # con textos largos). El texto se divide en muchas lineas cortas (ver
+        # _finalize_transcript / streaming) para que Tk no tenga que re-envolver una
+        # sola linea logica gigante en cada scroll (causa principal del lag).
+        tb = ctk.CTkTextbox(parent, font=ctk.CTkFont(family=fam, size=12), wrap="word",
+                            fg_color=T.BG, text_color=T.FG, border_width=0, undo=False)
+        tb.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        tb.configure(state="disabled")
+        return tb
+
+    # ---------------- helpers de UI (thread-safe) ----------------
+    def _drain_ui(self):
+        """Ejecuta en el hilo principal las tareas de UI encoladas por los workers."""
+        # 1) Tareas puntuales de la cola (baja frecuencia)
+        try:
+            while True:
+                fn = self._ui_queue.get_nowait()
+                try:
+                    fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+
+        # 2) Volcado coalescido de la transcripcion en vivo (una sola insercion/tick)
+        if self._stream_pending:
+            pending, self._stream_pending = self._stream_pending, []
+            self._append_text(self.txt_transcript, "".join(pending))
+
+        # 3) Progreso: aplicar solo el ultimo valor
+        if self._pending_progress is not None:
+            frac, status = self._pending_progress
+            self._pending_progress = None
+            self._apply_progress(frac, status)
+
+        try:
+            self.after(50, self._drain_ui)
+        except Exception:
+            pass
+
+    def _enqueue(self, fn):
+        """Encola un callable de cero argumentos para ejecutarse en el hilo principal."""
+        self._ui_queue.put(fn)
+
+    def _ui(self, fn, *args):
+        self._enqueue(lambda: fn(*args))
+
+    def _set_text(self, tb, text):
+        tb.configure(state="normal")
+        tb.delete("1.0", "end")
+        tb.insert("1.0", text)
+        tb.configure(state="disabled")
+
+    def _append_text(self, tb, text):
+        tb.configure(state="normal")
+        tb.insert("end", text)
+        tb.see("end")
+        tb.configure(state="disabled")
+
+    def _log(self, msg):
+        self._ui(self._append_text, self.txt_log, msg.rstrip() + "\n")
+
+    def _stage(self, text, color=None):
+        c = color or T.FG
+        self._enqueue(lambda: self.stage_label.configure(text=text, text_color=c))
+
+    def _progress(self, frac, status=None):
+        # Solo guarda el ultimo valor; _drain_ui lo aplica (coalescing).
+        self._pending_progress = (frac, status)
+
+    def _apply_progress(self, frac, status):
+        if frac is None:
+            if self._prog_mode != "indeterminate":
+                self._prog_mode = "indeterminate"
+                self.progress.configure(mode="indeterminate")
+                self.progress.start()
+        else:
+            if self._prog_mode == "indeterminate":
+                self._prog_mode = "determinate"
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+            self.progress.set(max(0.0, min(1.0, frac)))
+        if status:
+            self.stage_label.configure(text=status, text_color=T.FG)
+
+    # ---------------- modo de entrada ----------------
+    def _set_mode(self, mode):
+        self.mode = mode
+        self.mode_seg.set(mode)
+        if mode == "URL":
+            self.input_entry.configure(placeholder_text="Pega una URL (YouTube, etc.)")
+            self.input_btn.configure(text="Cargar")
+        elif mode == "Audio":
+            self.input_entry.configure(placeholder_text="Selecciona un archivo de audio...")
+            self.input_btn.configure(text="Examinar")
+        else:
+            self.input_entry.configure(placeholder_text="Selecciona un archivo de video...")
+            self.input_btn.configure(text="Examinar")
+        self.source_path = None
+        self.fetched_url = None
+        self.meta = None
+        self._current_cover = None
+        self._source_ref = None
+        self._hide_skeleton()
+        self.preview.show_hint()
+
+    # ---- skeleton <-> preview ----
+    def _show_skeleton(self):
+        self.preview.grid_remove()
+        self.skeleton.grid(row=0, column=0, sticky="we")
+        self.skeleton.start()
+
+    def _hide_skeleton(self):
+        self.skeleton.stop()
+        self.skeleton.grid_remove()
+        self.preview.grid(row=0, column=0, sticky="we")
+
+    def _primary_input_action(self):
+        if self.busy:
+            return
+        if self.mode == "URL":
+            url = self.input_entry.get().strip()
+            if not url:
+                messagebox.showwarning(APP_TITLE, "Pega una URL primero.")
+                return
+            self._probe_url(url)
+        else:
+            self._browse_file()
+
+    def _browse_file(self):
+        types = AUDIO_EXTS if self.mode == "Audio" else VIDEO_EXTS
+        path = filedialog.askopenfilename(title=f"Selecciona {self.mode.lower()}", filetypes=types)
+        if not path:
+            return
+        self.source_path = path
+        self.input_entry.delete(0, "end")
+        self.input_entry.insert(0, path)
+        self._probe_local(path)
+
+    # ---- probe unificado (corre en hilo, muestra skeleton) ----
+    def _probe_url(self, url):
+        self._current_cover = None
+        self._show_skeleton()
+        self.input_btn.configure(state="disabled")
+        threading.Thread(target=self._probe_url_worker, args=(url,), daemon=True).start()
+
+    def _probe_url_worker(self, url):
+        try:
+            meta = downloader.fetch_info(url)
+            self.meta = meta
+            self.fetched_url = url
+            self._source_ref = ("url", meta.get("webpage_url") or url)
+            self._ui(lambda: (self._hide_skeleton(), self.preview.show_full(
+                title=meta["title"], uploader=meta["uploader"], duration=meta["duration"],
+                platform=meta["platform"], description=meta["description"])))
+            if meta.get("thumbnail"):
+                img = downloader.load_thumbnail_image(meta["thumbnail"])
+                if img is not None:
+                    self._current_cover = img
+                    self._ui(self.preview.set_thumbnail, img)
+        except Exception as e:
+            self._ui(lambda: (self._hide_skeleton(),
+                              self.preview.show_hint("No se pudo cargar la informacion.")))
+            self._ui(lambda: messagebox.showerror(APP_TITLE, f"Error al cargar la URL:\n{e}"))
+        finally:
+            self._ui(lambda: self.input_btn.configure(state="normal"))
+
+    def _probe_local(self, path):
+        self._current_cover = None
+        self._show_skeleton()
+        self.input_btn.configure(state="disabled")
+        threading.Thread(target=self._probe_local_worker, args=(path,), daemon=True).start()
+
+    def _probe_local_worker(self, path):
+        try:
+            m = media_meta.probe_local(path)
+            self.meta = {"title": m["title"], "platform": m["kind"], "uploader": m["uploader"],
+                         "duration": m["duration"], "kind": m["kind"]}
+            self._source_ref = ("video" if m["kind"] == "Video" else "audio", path)
+            cover = m["cover"]
+            self._current_cover = cover
+            if cover is not None:
+                self._ui(lambda: (self._hide_skeleton(), self.preview.show_full(
+                    title=m["title"], uploader=m["uploader"], duration=m["duration"],
+                    platform=f"Archivo · {m['kind']}", description=None, cover=cover)))
+            else:
+                self._ui(lambda: (self._hide_skeleton(), self.preview.show_compact(
+                    title=m["title"], kind=m["kind"], size_mb=m["size_mb"], duration=m["duration"])))
+        except Exception as e:
+            self._ui(lambda: (self._hide_skeleton(),
+                              self.preview.show_hint(f"No se pudo leer el archivo: {e}")))
+        finally:
+            self._ui(lambda: self.input_btn.configure(state="normal"))
+
+    def _toggle_engine(self):
+        state = "normal" if self.summarize_var.get() else "disabled"
+        self.engine_menu.configure(state=state)
+        self.detail_menu.configure(state=state)
+
+    # ---------------- pipeline ----------------
+    def _start(self, do_summary):
+        if self.busy:
+            return
+        # Validacion de entrada
+        if self.mode == "URL":
+            url = self.input_entry.get().strip()
+            if not url:
+                messagebox.showwarning(APP_TITLE, "Pega una URL primero.")
+                return
+        else:
+            if not self.source_path or not os.path.exists(self.source_path):
+                messagebox.showwarning(APP_TITLE, "Selecciona un archivo valido primero.")
+                return
+
+        # Leer TODOS los valores de Tk aqui (hilo principal). El worker no debe
+        # tocar variables/widgets de Tkinter directamente (no es thread-safe).
+        cfg = {
+            "mode": self.mode,
+            "url": self.input_entry.get().strip(),
+            "source_path": self.source_path,
+            "model": self.model_var.get(),
+            "device": DEVICES[self.device_var.get()],
+            "language": LANGUAGES[self.lang_var.get()],
+            "engine": self.engine_var.get(),
+            "detail": DETAILS[self.detail_var.get()],
+            "do_summary": do_summary,
+        }
+
+        self.cancel_flag = False
+        self._stream_pending = []
+        self._pending_progress = None
+        self._chat = []
+        self._render_chat()
+        self._set_busy(True)
+        self._set_text(self.txt_transcript, "")
+        self._set_text(self.txt_summary, "")
+        threading.Thread(target=self._pipeline, args=(cfg,), daemon=True).start()
+
+    def _pipeline(self, cfg):
+        do_summary = cfg["do_summary"]
+        try:
+            meta = self.meta or {}
+            # 1) Obtener audio
+            if cfg["mode"] == "URL":
+                url = cfg["url"]
+                if self.fetched_url != url or not self.meta:
+                    self._stage("Obteniendo informacion de la fuente...")
+                    self._progress(None)
+                    meta = downloader.fetch_info(url)
+                    self.meta = meta
+                    self.fetched_url = url
+                    self._ui(lambda: (self._hide_skeleton(), self.preview.show_full(
+                        title=meta["title"], uploader=meta["uploader"], duration=meta["duration"],
+                        platform=meta["platform"], description=meta["description"])))
+                self._source_ref = ("url", meta.get("webpage_url") or url)
+                self._log(f"Fuente: {meta.get('title')} ({meta.get('platform')})")
+                self._stage("Descargando audio...")
+                self._progress(None)
+                audio_path = downloader.download_audio(
+                    url, os.path.join(self.out_dir, "downloads"),
+                    progress_cb=lambda f, s: self._progress(f, s))
+                self._log(f"Audio descargado: {os.path.basename(audio_path)}")
+            else:
+                audio_path = cfg["source_path"]
+                meta = self.meta or {"title": os.path.basename(audio_path)}
+                self._source_ref = ("video" if cfg["mode"] == "Video" else "audio", audio_path)
+                self._log(f"Archivo local: {audio_path}")
+
+            if self._cancelled():
+                return
+
+            # 2) Cargar modelo
+            model = cfg["model"]
+            device = cfg["device"]
+            self._stage(f"Cargando modelo {model}...")
+            self._progress(None)
+            used = self.transcriber.load(model, device, log_cb=self._log)
+            self._ui(lambda: self.device_badge.configure(
+                text=f"  ● {'GPU (CUDA)' if used == 'cuda' else 'CPU'}  ",
+                text_color=T.ACCENT if used == "cuda" else T.WARN))
+
+            if self._cancelled():
+                return
+
+            # 3) Transcribir (con streaming)
+            language = cfg["language"]
+            self._stage("Transcribiendo...")
+            self._progress(0.0)
+            result = self.transcriber.transcribe(
+                audio_path, language=language,
+                segment_cb=lambda st, en, tx: self._stream_pending.append(tx + "\n"),
+                progress_cb=lambda f, s: self._progress(f, s),
+                cancel_check=self._cancelled,
+            )
+            self.result = result
+
+            # Render final: una linea por segmento con [mm:ss] clicable. Muchas lineas
+            # cortas -> Tk re-envuelve rapido (scroll fluido) y ademas cada timestamp
+            # permite saltar a "ver el momento".
+            segs = result["segments"]
+
+            def _finalize_transcript():
+                self._stream_pending.clear()  # descartar fragmentos pendientes
+                transcript_view.render_transcript(self.txt_transcript, segs, self._on_timestamp)
+            self._enqueue(_finalize_transcript)
+
+            self._log(f"Transcripcion lista: {len(result['segments'])} segmentos, "
+                      f"idioma={result.get('language')}")
+            self._ui(lambda: self.tabs.set("Transcripcion"))
+
+            if self._cancelled():
+                return
+
+            # 4) Resumen (opcional)
+            if do_summary:
+                engine = cfg["engine"]
+                self._stage(f"Resumiendo con {engine}...")
+                self._progress(0.0)
+                self._ui(lambda: self.tabs.set("Registro"))
+                summary = summarizer.summarize(
+                    result["segments"], engine=engine, detail=cfg["detail"],
+                    progress_cb=lambda f, s: self._progress(f, s),
+                    log_cb=self._log, cancel_check=self._cancelled,
+                )
+                self.summary_md = summary
+                self._ui(lambda: mdview.render_markdown(self.txt_summary, summary))
+                self._ui(lambda: self.tabs.set("Resumen"))
+
+            # 5) Guardar en historial (auto)
+            if not self._cancelled():
+                try:
+                    self._save_to_history(cfg, meta, result)
+                except Exception as e:
+                    self._log(f"No se pudo guardar en historial: {e}")
+
+            self._stage("Completado.", T.ACCENT)
+            self._progress(1.0, "Completado.")
+        except Exception as e:
+            tb = traceback.format_exc()
+            self._log("ERROR:\n" + tb)
+            self._stage("Error.", T.DANGER)
+            self._ui(lambda: messagebox.showerror(APP_TITLE, f"Ocurrio un error:\n{e}"))
+        finally:
+            self._ui(self._set_busy, False)
+
+    def _cancelled(self):
+        return self.cancel_flag
+
+    def _cancel(self):
+        self.cancel_flag = True
+        self._stage("Cancelando...", T.WARN)
+
+    # ---------------- historial ----------------
+    def _save_to_history(self, cfg, meta, result):
+        hist_meta = {
+            "title": meta.get("title") or "Sin titulo",
+            "kind": meta.get("kind") or (meta.get("platform") if cfg["mode"] == "URL" else cfg["mode"]),
+            "platform": meta.get("platform") or cfg["mode"],
+            "uploader": meta.get("uploader"),
+            "duration": result.get("duration") or meta.get("duration") or 0,
+            "source": cfg.get("url") or cfg.get("source_path"),
+            "model": cfg.get("model"),
+            "language": result.get("language") or cfg.get("language"),
+            "engine": cfg.get("engine"),
+            "detail": cfg.get("detail"),
+        }
+        jid = history.save_job(hist_meta, result["segments"], result["text"],
+                               self.summary_md if cfg["do_summary"] else None,
+                               self._current_cover)
+        self._log(f"Guardado en historial (id {jid}).")
+        self._ui(self._refresh_history)
+
+    def _refresh_history(self):
+        try:
+            self.sidebar.refresh()
+        except Exception:
+            pass
+
+    def _toggle_history(self):
+        if self._sidebar_open:
+            self.sidebar.grid_remove()
+            self.grid_columnconfigure(0, minsize=0)
+            self._sidebar_open = False
+        else:
+            self.grid_columnconfigure(0, minsize=250)
+            self.sidebar.grid()
+            self.sidebar.refresh()
+            self._sidebar_open = True
+
+    def _open_history(self, jid):
+        if self.busy:
+            messagebox.showinfo(APP_TITLE, "Espera a que termine el proceso actual.")
+            return
+        data = history.load_job(jid)
+        if not data:
+            messagebox.showerror(APP_TITLE, "No se pudo cargar ese elemento del historial.")
+            return
+        m = data["meta"]
+        self.meta = m
+        self.result = {"text": data["text"], "segments": data["segments"],
+                       "language": m.get("language"), "duration": m.get("duration") or 0}
+        self.summary_md = data["summary_md"]
+        self.fetched_url = None
+        self.source_path = None
+
+        # Reconstruir source_ref para "ver el momento" desde el historial.
+        src = m.get("source")
+        self._source_ref = None
+        if src:
+            if str(src).startswith("http"):
+                self._source_ref = ("url", src)
+            elif (m.get("kind") or "").lower().startswith("v"):
+                self._source_ref = ("video", src)
+            else:
+                self._source_ref = ("audio", src)
+
+        cover = None
+        if data["cover_path"]:
+            try:
+                from PIL import Image
+                cover = Image.open(data["cover_path"]).convert("RGB")
+            except Exception:
+                cover = None
+        self._current_cover = cover
+        self._hide_skeleton()
+        if cover is not None:
+            self.preview.show_full(title=m.get("title"), uploader=m.get("uploader"),
+                                   duration=m.get("duration"), platform=m.get("platform"),
+                                   description=None, cover=cover)
+        else:
+            self.preview.show_compact(title=m.get("title") or "Sin titulo",
+                                      kind=m.get("kind") or "Audio", duration=m.get("duration"))
+
+        transcript_view.render_transcript(self.txt_transcript, data["segments"], self._on_timestamp)
+        self._chat = []
+        self._render_chat()
+        if data["summary_md"]:
+            mdview.render_markdown(self.txt_summary, data["summary_md"])
+            self.tabs.set("Resumen")
+        else:
+            self._set_text(self.txt_summary, "")
+            self.tabs.set("Transcripcion")
+        title = (m.get("title") or "")[:40]
+        self._stage(f"Cargado del historial: {title}", T.ACCENT)
+        self._progress(1.0, "Cargado del historial.")
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        self.btn_transcribe.configure(state=state)
+        self.btn_full.configure(state=state)
+        self.input_btn.configure(state=state)
+        self.mode_seg.configure(state=state)
+        if busy:
+            self.btn_cancel.grid(row=1, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        else:
+            self.btn_cancel.grid_forget()
+            if self._prog_mode == "indeterminate":
+                self._prog_mode = "determinate"
+                self.progress.stop()
+                self.progress.configure(mode="determinate")
+
+    # ---------------- buscador ----------------
+    def _active_search(self):
+        return self._search.get(self.tabs.get())
+
+    def _search_key(self, event):
+        # No re-buscar con las flechas de navegacion (Return ya salta al siguiente).
+        if event.keysym in ("Up", "Down", "Return"):
+            return
+        self._search_run()
+
+    def _update_count(self, sc):
+        n = len(sc.matches)
+        self.search_count.configure(text=f"{sc.current()}/{n}" if n else
+                                    ("0" if self.search_entry.get().strip() else ""))
+
+    def _search_run(self):
+        sc = self._active_search()
+        if not sc:
+            return
+        sc.search(self.search_entry.get())
+        self._update_count(sc)
+
+    def _search_next(self):
+        sc = self._active_search()
+        if not sc:
+            return
+        if not sc.matches:
+            self._search_run()
+            return
+        sc.next()
+        self._update_count(sc)
+
+    def _search_prev(self):
+        sc = self._active_search()
+        if sc and sc.matches:
+            sc.prev()
+            self._update_count(sc)
+
+    # ---------------- chat / Q&A ----------------
+    def _render_chat(self):
+        if not self._chat:
+            self._set_text(self.txt_chat,
+                           "Hazle preguntas al video. Las respuestas se basan en la "
+                           "transcripcion y citan los momentos [mm:ss].\n\n"
+                           "(Primero transcribe algo, o abre un trabajo del historial.)")
+            return
+        md = ""
+        for role, text in self._chat:
+            if role == "q":
+                md += f"**Tú:** {text}\n\n"
+            elif role == "a":
+                md += f"{text}\n\n---\n\n"
+            else:  # pensando
+                md += f"_{text}_\n\n"
+        mdview.render_markdown(self.txt_chat, md)
+        self.txt_chat._textbox.see("end")
+
+    def _chat_send(self):
+        if self._chat_busy:
+            return
+        q = self.chat_entry.get().strip()
+        if not q:
+            return
+        if not self.result or not self.result.get("segments"):
+            messagebox.showinfo(APP_TITLE, "Primero transcribe algo (o abre un trabajo del historial) para poder preguntar.")
+            return
+        self.chat_entry.delete(0, "end")
+        self._chat.append(("q", q))
+        self._chat.append(("t", "Pensando..."))
+        self._render_chat()
+        self._chat_busy = True
+        self.chat_send_btn.configure(state="disabled", text="...")
+        engine = self.engine_var.get()
+        threading.Thread(target=self._chat_worker, args=(q, engine), daemon=True).start()
+
+    def _chat_worker(self, question, engine):
+        try:
+            ts = "\n".join(
+                f"[{transcript_view._fmt_ts(s.get('start', 0))}] {s.get('text', '')}"
+                for s in self.result["segments"])
+            prompt = _QA_PROMPT.format(transcript=ts, question=question)
+            ans = summarizer.run_cli(engine, prompt, timeout=300)
+        except Exception as e:
+            ans = f"_(Error al consultar {engine}: {e})_"
+
+        def finish():
+            if self._chat and self._chat[-1][0] == "t":
+                self._chat.pop()
+            self._chat.append(("a", (ans or "").strip() or "_(sin respuesta)_"))
+            self._render_chat()
+            self._chat_busy = False
+            self.chat_send_btn.configure(state="normal", text="Preguntar")
+        self._ui(finish)
+
+    # ---------------- ver el momento (timestamp click) ----------------
+    def _on_timestamp(self, seconds):
+        ref = self._source_ref
+        secs = int(seconds or 0)
+        ts = transcript_view._fmt_ts(secs)
+        if not ref:
+            self._stage("No hay fuente asociada para saltar al momento.", T.WARN)
+            return
+        kind, target = ref
+        if kind == "url":
+            sep = "&" if "?" in target else "?"
+            try:
+                webbrowser.open(f"{target}{sep}t={secs}")
+                self._stage(f"Abriendo el video en {ts}...", T.ACCENT)
+            except Exception as e:
+                messagebox.showerror(APP_TITLE, f"No se pudo abrir el navegador:\n{e}")
+        elif kind == "video":
+            if not (target and os.path.exists(target)):
+                messagebox.showwarning(APP_TITLE, "El archivo de video ya no esta en su ruta.")
+                return
+            self._show_video_moment(target, secs)
+        else:  # audio
+            if target and os.path.exists(target):
+                try:
+                    if os.name == "nt":
+                        os.startfile(target)
+                    self._stage(f"Abriendo audio (momento {ts})...", T.ACCENT)
+                except Exception as e:
+                    messagebox.showerror(APP_TITLE, f"No se pudo abrir el audio:\n{e}")
+            else:
+                self._stage("Audio no disponible en su ruta.", T.WARN)
+
+    def _show_video_moment(self, path, seconds):
+        win = ctk.CTkToplevel(self)
+        win.title(f"Momento del video · {transcript_view._fmt_ts(seconds)}")
+        win.configure(fg_color=T.BG)
+        win.geometry("760x540")
+        win.transient(self)
+        state = {"sec": max(0, int(seconds)), "img": None}
+
+        img_label = ctk.CTkLabel(win, text="Cargando frame...", fg_color=T.MUTED,
+                                 corner_radius=8, text_color=T.FG_MUTED)
+        img_label.pack(padx=16, pady=(16, 8), fill="both", expand=True)
+        time_label = ctk.CTkLabel(win, text="", font=T.font(15, "bold"), text_color=T.ACCENT)
+        time_label.pack(pady=(0, 2))
+        txt_label = ctk.CTkLabel(win, text="", font=T.font(12), text_color=T.FG_MUTED,
+                                 wraplength=700, justify="left")
+        txt_label.pack(padx=16, pady=(0, 8))
+        ctrl = ctk.CTkFrame(win, fg_color="transparent")
+        ctrl.pack(pady=(0, 14))
+
+        def seg_text_at(sec):
+            best = ""
+            for s in (self.result.get("segments") if self.result else []):
+                if s.get("start", 0) <= sec:
+                    best = s.get("text", "")
+                else:
+                    break
+            return best
+
+        def refresh():
+            sec = state["sec"]
+            time_label.configure(text=transcript_view._fmt_ts(sec))
+            txt_label.configure(text=seg_text_at(sec))
+            img = media_meta.frame_at(path, sec)
+            if img is not None:
+                w = 700
+                h = int(img.height * (w / img.width))
+                if h > 380:
+                    h = 380
+                    w = int(img.width * (h / img.height))
+                cimg = ctk.CTkImage(light_image=img, dark_image=img, size=(w, h))
+                state["img"] = cimg
+                img_label.configure(image=cimg, text="")
+            else:
+                img_label.configure(text="(sin frame)", image=None)
+
+        def step(d):
+            state["sec"] = max(0, state["sec"] + d)
+            refresh()
+
+        ctk.CTkButton(ctrl, text="◀ -5s", width=80, command=lambda: step(-5),
+                      fg_color=T.SURFACE_2, hover_color=T.MUTED).pack(side="left", padx=6)
+        ctk.CTkButton(ctrl, text="+5s ▶", width=80, command=lambda: step(5),
+                      fg_color=T.SURFACE_2, hover_color=T.MUTED).pack(side="left", padx=6)
+        ctk.CTkButton(ctrl, text="Abrir en reproductor", command=lambda: (
+            os.startfile(path) if os.name == "nt" else None),
+            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG).pack(side="left", padx=6)
+
+        refresh()
+        win.after(60, win.lift)
+
+    # ---------------- exportar ----------------
+    def _base_name(self):
+        title = (self.meta or {}).get("title") or "transcripcion"
+        return exporters.default_filename(title, "")
+
+    def _export(self, kind):
+        try:
+            if kind in ("txt", "srt") and not self.result:
+                return self._warn_empty("transcripcion")
+            if kind in ("md", "pdf") and not self.summary_md:
+                return self._warn_empty("resumen")
+
+            path = self._ask_save(kind)
+            if not path:
+                return
+
+            if kind == "txt":
+                exporters.save_txt(path, self.result["text"])
+            elif kind == "srt":
+                exporters.save_srt(path, self.result["segments"])
+            elif kind == "md":
+                exporters.save_md(path, self.summary_md, self.meta)
+            elif kind == "pdf":
+                exporters.save_pdf(path, self.summary_md, self.meta)
+
+            self._stage(f"Guardado: {os.path.basename(path)}", T.ACCENT)
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, f"No se pudo guardar:\n{e}")
+
+    def _ask_save(self, ext):
+        return filedialog.asksaveasfilename(
+            title="Guardar", defaultextension=f".{ext}",
+            initialfile=exporters.default_filename((self.meta or {}).get("title"), ext),
+            initialdir=self.out_dir, filetypes=[(ext.upper(), f"*.{ext}"), ("Todos", "*.*")])
+
+    def _warn_empty(self, what):
+        messagebox.showinfo(APP_TITLE, f"Aun no hay {what} para exportar.")
+
+    def _copy_active(self):
+        tab = self.tabs.get()
+        if tab == "Resumen" and self.summary_md:
+            text = self.summary_md          # copiar el Markdown crudo, no el render
+        else:
+            tb = {"Transcripcion": self.txt_transcript, "Resumen": self.txt_summary,
+                  "Registro": self.txt_log}.get(tab, self.txt_transcript)
+            text = tb.get("1.0", "end").strip()
+        if not text:
+            return self._warn_empty("contenido")
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self._stage("Copiado al portapapeles.", T.ACCENT)
+
+    def _open_out_dir(self):
+        path = self.out_dir
+        if os.name == "nt":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            import subprocess; subprocess.Popen(["open", path])
+        else:
+            import subprocess; subprocess.Popen(["xdg-open", path])
+
+    # ---------------- misc ----------------
+    def _autopaste_url(self):
+        try:
+            clip = self.clipboard_get()
+            if clip and ("youtube.com/" in clip or "youtu.be/" in clip or clip.startswith("http")):
+                if self.mode == "URL" and not self.input_entry.get():
+                    self.input_entry.insert(0, clip.strip())
+        except Exception:
+            pass
+
+    def _on_close(self):
+        if self.busy:
+            if not messagebox.askyesno(APP_TITLE, "Hay un proceso en curso. ¿Salir de todos modos?"):
+                return
+            self.cancel_flag = True
+        self.destroy()
+
+
+if __name__ == "__main__":
+    app = TranscriberApp()
+    app.mainloop()

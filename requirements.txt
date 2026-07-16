@@ -1,0 +1,21 @@
+# --- Interfaz ---
+customtkinter>=5.2.2
+
+# --- STT (transcripcion) ---
+faster-whisper>=1.0.3   # trae 'av' (PyAV) para decodificar audio/video sin ffmpeg externo
+
+# --- Descarga de fuentes (YouTube y +1000 sitios) + preview ---
+yt-dlp>=2024.1.0
+requests>=2.31.0
+pillow>=10.0.0
+mutagen>=1.47.0        # caratula embebida de audio (APIC/covr/FLAC/OGG)
+
+# --- Exportar resumen a PDF con formato (PDF puro en Python, sin binarios) ---
+reportlab>=4.0.0
+
+# --- Aceleracion GPU en Windows (cuBLAS / cuDNN para CUDA 12) ---
+# Necesarios para device=cuda con faster-whisper en Windows.
+# Si no hay GPU, la app cae automaticamente a CPU (int8) y estos no se usan.
+nvidia-cublas-cu12; platform_system == "Windows"
+nvidia-cudnn-cu12; platform_system == "Windows"
+nvidia-cuda-runtime-cu12; platform_system == "Windows"
