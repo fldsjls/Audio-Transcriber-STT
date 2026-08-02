@@ -4,3 +4,6 @@ models/
 output/
 history/
 .venv/
+
+# lanzador generado por make_app.sh
+Audio Transcriber.app/

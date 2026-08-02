@@ -26,7 +26,7 @@ from ui.history_panel import HistoryPanel
 from ui.terminal import TerminalPanel
 from ui import mdview
 from ui import transcript_view
-from core import downloader, exporters, media_meta, history, video_index
+from core import downloader, exporters, media_meta, history, video_index, video_batch
 from core.transcriber import (Transcriber, AVAILABLE_MODELS, DEFAULT_MODEL,
                               DEVICE_CHOICES, GPU_LABEL, BACKEND_NAME,
                               TRANSLATE_FALLBACK, gpu_available, device_label,
@@ -364,7 +364,7 @@ class TranscriberApp(ctk.CTk):
         # Exportar
         exp = ctk.CTkFrame(right, fg_color="transparent")
         exp.grid(row=3, column=0, sticky="we", pady=(T.GAP, 0))
-        for i in range(7):
+        for i in range(8):
             exp.grid_columnconfigure(i, weight=1)
         specs = [
             ("Texto .txt", lambda: self._export("txt")),
@@ -372,6 +372,7 @@ class TranscriberApp(ctk.CTk):
             ("Resumen .md", lambda: self._export("md")),
             ("Resumen .pdf", lambda: self._export("pdf")),
             ("Paquete video", self._export_video_package),
+            ("Lote de videos", self._start_batch),
             ("Copiar", self._copy_active),
             ("Abrir carpeta", self._open_out_dir),
         ]
@@ -1272,6 +1273,89 @@ class TranscriberApp(ctk.CTk):
                 self._stage("Error.", T.ERR)
                 self._ui(lambda: messagebox.showerror(
                     APP_TITLE, f"No se pudo generar el paquete:\n{e}"))
+        finally:
+            self._ui(self._set_busy, False)
+
+    # ---------------- lote de videos ----------------
+    def _start_batch(self):
+        """Procesa varios videos en cola: un paquete por clip + indice del lote."""
+        if self.busy:
+            return
+        paths = filedialog.askopenfilenames(
+            title="Selecciona los videos del lote", filetypes=VIDEO_EXTS + AUDIO_EXTS)
+        if not paths:
+            return
+        cfg = {
+            "paths": list(paths),
+            "model": self.model_var.get(),
+            "device": DEVICE_CHOICES[self.device_var.get()],
+            "language": LANGUAGES[self.lang_var.get()],
+        }
+        self.cancel_flag = False
+        self._set_busy(True)
+        self._ui(lambda: self.tabs.set("Registro"))
+        threading.Thread(target=self._batch_worker, args=(cfg,), daemon=True).start()
+
+    def _batch_worker(self, cfg):
+        try:
+            n = len(cfg["paths"])
+            self._log(f"Lote: {n} archivo(s).")
+            self._stage(f"Cargando modelo {cfg['model']}...")
+            self._progress(None)
+            used = self.transcriber.load(cfg["model"], cfg["device"],
+                                         log_cb=self._log, word_timestamps=True)
+            self._ui(lambda: self.device_badge.set(
+                text=device_label(used), state="ok" if is_gpu(used) else "pend"))
+
+            entries = []
+            for i, path in enumerate(cfg["paths"], 1):
+                if self._cancelled():
+                    return
+                name = os.path.basename(path)
+                self._stage(f"Transcribiendo {i}/{n}: {name}")
+                self._log(f"[{i}/{n}] {name}")
+                try:
+                    # El progreso de cada clip ocupa su franja dentro del total,
+                    # para que la barra avance de punta a punta y no se reinicie.
+                    base = (i - 1) / n
+                    res = self.transcriber.transcribe(
+                        path, language=cfg["language"], word_timestamps=True,
+                        progress_cb=lambda f, s, b=base: self._progress(b + f / n, s),
+                        cancel_check=self._cancelled, log_cb=self._log)
+                    entries.append({"path": path, "result": res,
+                                    "title": os.path.splitext(name)[0]})
+                except Exception as e:
+                    if self._cancelled():
+                        return
+                    self._log(f"    FALLO al transcribir: {e}")
+
+            if self._cancelled():
+                return
+            if not entries:
+                raise RuntimeError("Ningun archivo del lote se pudo transcribir.")
+
+            self._stage("Armando el lote...")
+            self._progress(None)
+            root = video_batch.build_batch(
+                entries, self.out_dir, title="lote", log_cb=self._log,
+                cancel_check=self._cancelled)
+
+            self._stage("Lote listo.", T.OK)
+            self._progress(1.0, "Lote listo.")
+            self._ui(lambda: messagebox.showinfo(
+                APP_TITLE, f"Lote generado en:\n{root}\n\n"
+                           f"El README de adentro lista los clips, las sesiones "
+                           f"detectadas y las retomas."))
+            self._ui(lambda: open_path(root))
+        except Exception as e:
+            if self._cancelled():
+                self._log("Cancelado por el usuario.")
+                self._stage("Cancelado.", T.PEND)
+            else:
+                self._log("ERROR:\n" + traceback.format_exc())
+                self._stage("Error.", T.ERR)
+                self._ui(lambda: messagebox.showerror(
+                    APP_TITLE, f"No se pudo generar el lote:\n{e}"))
         finally:
             self._ui(self._set_busy, False)
 

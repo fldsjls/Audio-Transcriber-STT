@@ -134,6 +134,34 @@ marcan como verticales, asi que un vertical de iPhone aparece como
 Los frames del paquete y el video renderizado ya salen derechos: usa `width` y
 `height` para razonar sobre encuadre, y olvidate de `stored_*`.
 
+## Lotes de varios clips
+
+Si la carpeta tiene `lote.json` en vez de `manifest.json`, es un lote: varios
+clips, cada uno con su paquete completo adentro, mas un indice comun.
+
+`lote.json` trae dos agrupamientos ya calculados:
+
+- **`sessions`** — clips grabados con el mismo aparato, en el mismo lugar y
+  cerca en el tiempo. Clips de sesiones distintas casi seguro no van en el
+  mismo video; si vas a mezclarlos, que sea a proposito.
+- **`retakes`** — dentro de una sesion, clips que dicen casi lo mismo. Son
+  intentos de la misma linea: eligi uno y descarta el resto. El campo
+  `similitud` dice que tan parecidos son.
+
+Un tramo puede decir de que clip sale. Sin `clip`, se usa el primero:
+
+```json
+{"keep": [
+  {"clip": "toma1-paquete", "start": 0.0, "end": 3.0},
+  {"clip": "toma3-paquete", "start": 0.2, "end": 3.5}
+]}
+```
+
+El render normaliza al formato del PRIMER tramo: escala sin deformar (agrega
+barras si el aspecto no coincide), endereza los verticales y unifica fps y
+sample rate. Si vas a mezclar vertical con horizontal, pone primero el tramo
+cuyo formato quieras para todo el video.
+
 ## Limites que conviene decir en voz alta
 
 - La transcripcion tiene errores del modelo. Si una decision depende de una

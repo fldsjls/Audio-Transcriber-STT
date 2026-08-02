@@ -243,7 +243,24 @@ python -m core.video_render <package> edits.json out.mp4
 
 Removing filler words, dropping silences, cutting a short, or reordering the talk all reduce to that list. Rendering re-encodes rather than stream-copying, because copying can only cut on keyframes and word-level editing needs frame accuracy. Requires `ffmpeg` (`brew install ffmpeg`).
 
+### Batches
+
+**Lote de videos** queues several clips at once — one package each, plus a `lote.json` index that groups them:
+
+- **sessions** — same camera, same GPS location, recorded close in time. Clips from different sessions almost certainly don't belong in the same video.
+- **retakes** — within a session, clips whose transcripts are nearly identical. Those are attempts at the same line; pick one.
+
+Both come from metadata already in the files (creation time, `com.apple.quicktime.make/model`, GPS) plus transcript similarity — no extra model. An edit can then pull ranges from different clips, and the render normalises resolution, rotation and fps to the first range's format.
+
 `skills/video-package/SKILL.md` teaches an agent the workflow — copy it to `~/.claude/skills/` to have it available wherever you open a package.
+
+## Launching on macOS
+
+```bash
+./make_app.sh /Applications
+```
+
+Builds **Audio Transcriber.app** — a small bundle that points at this checkout rather than copying it, so pulling the repo updates the app. It adds Homebrew to the `PATH` (a Finder-launched app doesn't inherit it, and without it `ffmpeg` and the agent CLIs go missing) and logs to `output/app.log`. Being unsigned, the first launch may need right-click → Open.
 
 ## Roadmap
 

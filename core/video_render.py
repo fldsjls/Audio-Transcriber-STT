@@ -28,6 +28,12 @@ MIN_RANGE = 0.04     # ~1 frame a 24 fps: menos que esto no produce video
 
 
 def load_edits(path):
+    """
+    Lee el JSON de ediciones. Devuelve [(start, end, clip_or_None)].
+
+    'clip' es opcional y solo tiene sentido en un lote: nombra de que paquete
+    sale el tramo. Sin el, se usa la unica fuente disponible.
+    """
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     keep = data.get("keep") if isinstance(data, dict) else data
@@ -41,7 +47,7 @@ def load_edits(path):
             raise ValueError(f"Tramo {i} invalido: se esperaba {{start, end}}, llego {r!r}")
         if b <= a:
             raise ValueError(f"Tramo {i} vacio o invertido: start={a} end={b}")
-        ranges.append((a, b))
+        ranges.append((a, b, r.get("clip") or r.get("source")))
     return ranges
 
 
@@ -176,19 +182,139 @@ def render_package(pkg_dir, edits_path, out_path, log_cb=None):
     """Renderiza usando el manifest del paquete para saber fuente y audio."""
     with open(os.path.join(pkg_dir, "manifest.json"), encoding="utf-8") as f:
         m = json.load(f)
-    ranges = load_edits(edits_path)
+    ranges = [(a, b) for a, b, _clip in load_edits(edits_path)]
     return render(m["source"], ranges, out_path,
                   has_audio=m.get("has_audio", True),
                   rotation=m.get("rotation", 0),
                   duration=m.get("duration"), log_cb=log_cb)
 
 
+# ---------------------------------------------------------------- multi-clip
+def render_batch(lote_dir, edits_path, out_path, crf=18, preset="medium",
+                 log_cb=None):
+    """
+    Renderiza una edicion que salta entre varios clips de un lote.
+
+    Los clips pueden diferir en resolucion, fps y rotacion, y concat exige que
+    todo entre con el mismo formato: cada tramo se endereza, se escala al
+    tamano del PRIMER tramo (con barras si hace falta, sin deformar) y se fija
+    a un fps y un sample rate comunes.
+    """
+    def log(m):
+        if log_cb:
+            log_cb(m)
+
+    with open(os.path.join(lote_dir, "lote.json"), encoding="utf-8") as f:
+        lote = json.load(f)
+    by_id = {c["id"]: c for c in lote["clips"]}
+    if not by_id:
+        raise RuntimeError("El lote no tiene clips.")
+
+    entries = load_edits(edits_path)
+    default_id = lote["clips"][0]["id"]
+
+    plan = []
+    for i, (a, b, clip_id) in enumerate(entries):
+        cid = clip_id or default_id
+        if cid not in by_id:
+            raise ValueError(
+                f"Tramo {i}: el clip '{cid}' no esta en el lote.\n"
+                f"Disponibles: {', '.join(sorted(by_id))}")
+        c = by_id[cid]
+        ok = validate_ranges([(a, b)], c["duration"], log)
+        if ok:
+            plan.append((c, ok[0][0], ok[0][1]))
+    if not plan:
+        raise ValueError("No queda ningun tramo utilizable.")
+    if len(plan) > MAX_SEGMENTS:
+        raise RuntimeError(f"{len(plan)} tramos supera el maximo de {MAX_SEGMENTS}.")
+
+    ffmpeg = get_ffmpeg_path()
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg no esta disponible y hace falta para renderizar.")
+    for c, _a, _b in plan:
+        if not os.path.isfile(c["source"]):
+            raise RuntimeError(f"No se encuentra el video de '{c['id']}':\n  {c['source']}")
+
+    # Formato de salida = el del primer tramo (ya en orientacion de pantalla).
+    tw, th = plan[0][0]["width"], plan[0][0]["height"]
+    fps = plan[0][0]["fps"] or 30
+    con_audio = all(c["has_audio"] for c, _a, _b in plan)
+    if not con_audio:
+        log("Aviso: algun clip no tiene audio; la salida va sin pista de audio.")
+
+    # Un input por clip usado (no por tramo): ffmpeg reusa el mismo decoder.
+    used = []
+    idx_of = {}
+    for c, _a, _b in plan:
+        if c["id"] not in idx_of:
+            idx_of[c["id"]] = len(used)
+            used.append(c)
+
+    parts, labels = [], []
+    for n, (c, a, b) in enumerate(plan):
+        src = idx_of[c["id"]]
+        rot = _TRANSPOSE.get((c.get("rotation") or 0) % 360, "")
+        rot = rot + "," if rot else ""
+        parts.append(
+            f"[{src}:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,{rot}"
+            f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"setsar=1,fps={fps:.4f}[v{n}]")
+        if con_audio:
+            dur = b - a
+            f = min(JOIN_FADE, dur / 4) if dur > 0 else 0
+            af = (f"[{src}:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS,"
+                  f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo")
+            if f > 0:
+                af += (f",afade=t=in:st=0:d={f:.3f}"
+                       f",afade=t=out:st={max(0, dur - f):.3f}:d={f:.3f}")
+            parts.append(af + f"[a{n}]")
+            labels.append(f"[v{n}][a{n}]")
+        else:
+            labels.append(f"[v{n}]")
+
+    n = len(plan)
+    if con_audio:
+        parts.append("".join(labels) + f"concat=n={n}:v=1:a=1[vout][aout]")
+    else:
+        parts.append("".join(labels) + f"concat=n={n}:v=1:a=0[vout]")
+
+    total = sum(b - a for _c, a, b in plan)
+    log(f"Renderizando {n} tramo(s) de {len(used)} clip(s), {total:.1f}s, "
+        f"a {tw}x{th} @ {fps:.2f}fps...")
+
+    # -noautorotate es una opcion POR INPUT: puesta una sola vez solo afecta al
+    # primer -i, y los demas entran ya rotados por ffmpeg. Sumado al transpose
+    # propio, el clip termina girado 180° — correcto en duracion, mal en imagen.
+    cmd = [ffmpeg, "-y"]
+    for c in used:
+        cmd += ["-noautorotate", "-i", c["source"]]
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[vout]"]
+    if con_audio:
+        cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
+
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          creationflags=creationflags)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg fallo:\n{proc.stderr[-1500:]}")
+    log(f"Listo: {out_path}")
+    return out_path
+
+
 def _cli(argv):
     if len(argv) < 4:
-        print("Uso:  python -m core.video_render <paquete> <edits.json> <salida.mp4>")
+        print("Uso:  python -m core.video_render <paquete-o-lote> <edits.json> <salida.mp4>")
         return 2
+    target = argv[1]
     try:
-        render_package(argv[1], argv[2], argv[3], log_cb=lambda m: print(m))
+        if os.path.isfile(os.path.join(target, "lote.json")):
+            render_batch(target, argv[2], argv[3], log_cb=lambda m: print(m))
+        else:
+            render_package(target, argv[2], argv[3], log_cb=lambda m: print(m))
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
