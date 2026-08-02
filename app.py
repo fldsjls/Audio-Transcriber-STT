@@ -231,6 +231,16 @@ class TranscriberApp(ctk.CTk):
                                       height=38, width=104)
         self.input_btn.grid(row=0, column=1)
 
+        # Procesar varios archivos en cola. Va aca, junto a la entrada, porque
+        # agregar mas videos es una ENTRADA: antes estaba en la fila de exportar
+        # y nadie lo encontraba, que es exactamente lo que uno espera cuando una
+        # accion de entrada se guarda entre las de salida.
+        self._batch_row = r
+        self.btn_batch = ghost_button(
+            left, "+   Varios archivos (procesar en cola)", self._start_batch,
+            height=34, font=T.font(12))
+        self.btn_batch.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
+
         # Preview (contenedor que conmuta skeleton <-> tarjeta)
         self.preview_holder = ctk.CTkFrame(left, fg_color="transparent")
         self.preview_holder.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
@@ -385,7 +395,7 @@ class TranscriberApp(ctk.CTk):
         # Exportar
         exp = ctk.CTkFrame(right, fg_color="transparent")
         exp.grid(row=3, column=0, sticky="we", pady=(T.GAP, 0))
-        for i in range(8):
+        for i in range(7):
             exp.grid_columnconfigure(i, weight=1)
         specs = [
             ("Texto .txt", lambda: self._export("txt")),
@@ -393,7 +403,6 @@ class TranscriberApp(ctk.CTk):
             ("Resumen .md", lambda: self._export("md")),
             ("Resumen .pdf", lambda: self._export("pdf")),
             ("Paquete video", self._export_video_package),
-            ("Lote de videos", self._start_batch),
             ("Copiar", self._copy_active),
             ("Abrir carpeta", self._open_out_dir),
         ]
@@ -550,6 +559,11 @@ class TranscriberApp(ctk.CTk):
         self.meta = None
         self._current_cover = None
         self._source_ref = None
+        # El lote abre un selector de archivos: no aplica al modo URL.
+        if mode == "URL":
+            self.btn_batch.grid_remove()
+        else:
+            self.btn_batch.grid()
         self._hide_skeleton()
         self.preview.show_hint()
         self._sync_actions()
@@ -990,6 +1004,7 @@ class TranscriberApp(ctk.CTk):
         self.btn_full.configure(state=state, text="Transcribiendo..." if busy
                                 else "Transcribir + Resumir")
         self.input_btn.configure(state=state)
+        self.btn_batch.configure(state=state)
         self.mode_seg.configure(state=state)
         if busy:
             self.btn_cancel.grid(row=1, column=0, columnspan=2, sticky="we", pady=(6, 0))
