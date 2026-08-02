@@ -53,6 +53,45 @@ def supports_translate(model_name):
     resolved = _MODEL_ALIASES.get(model_name, model_name)
     return resolved not in NO_TRANSLATE and not resolved.endswith(".en")
 
+
+# --- Alineacion DTW para timestamps por palabra ---
+# whisper.cpp necesita saber que cabezas de atencion usar para alinear, y eso
+# depende de la arquitectura del modelo. Con el preset equivocado los tiempos
+# salen corridos, sin dar error.
+_DTW_PRESETS = {
+    "tiny": "WHISPER_AHEADS_TINY", "tiny.en": "WHISPER_AHEADS_TINY_EN",
+    "base": "WHISPER_AHEADS_BASE", "base.en": "WHISPER_AHEADS_BASE_EN",
+    "small": "WHISPER_AHEADS_SMALL", "small.en": "WHISPER_AHEADS_SMALL_EN",
+    "medium": "WHISPER_AHEADS_MEDIUM", "medium.en": "WHISPER_AHEADS_MEDIUM_EN",
+    "large-v1": "WHISPER_AHEADS_LARGE_V1",
+    "large-v2": "WHISPER_AHEADS_LARGE_V2",
+    "large-v3": "WHISPER_AHEADS_LARGE_V3",
+    "large-v3-turbo": "WHISPER_AHEADS_LARGE_V3_TURBO",
+}
+
+_QUANT_SUFFIXES = ("-q5_0", "-q5_1", "-q8_0")
+
+
+def _base_model(model_name):
+    """'large-v3-turbo-q5_0' -> 'large-v3-turbo' (las cuantizadas comparten arquitectura)."""
+    for suf in _QUANT_SUFFIXES:
+        if model_name.endswith(suf):
+            return model_name[: -len(suf)]
+    return model_name
+
+
+def _dtw_context(model_name):
+    """context_params para alinear por palabra, o {} si el modelo no tiene preset."""
+    import _pywhispercpp as pw
+    preset = _DTW_PRESETS.get(_base_model(model_name))
+    if not preset or not hasattr(pw, preset):
+        return {}
+    return {
+        "dtw_token_timestamps": True,
+        "dtw_aheads_preset": getattr(pw, preset),
+        "dtw_mem_size": 128 * 1024 * 1024,
+    }
+
 _MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
 
 # Modelo Silero para el VAD de whisper.cpp (equivalente a vad_filter de
@@ -125,13 +164,17 @@ class Backend:
 
     def __init__(self):
         self.model = None
-        self._key = None          # (model_name, use_gpu)
+        self._key = None          # (model_name, use_gpu, word_timestamps)
         self.active_device = None
 
-    def load(self, model_name=DEFAULT_MODEL, device="auto", log_cb=None):
+    def load(self, model_name=DEFAULT_MODEL, device="auto", log_cb=None,
+             word_timestamps=False):
         """
         Carga (o reutiliza) el modelo. device: 'auto' | 'gpu' | 'cpu'.
         Devuelve el dispositivo realmente usado ('metal' o 'cpu').
+
+        word_timestamps activa la alineacion DTW, que se configura al crear el
+        contexto: por eso forma parte de la clave de cache y cambiarlo recarga.
         """
         def log(msg):
             if log_cb:
@@ -147,9 +190,14 @@ class Backend:
 
         attempts = [(True, "metal"), (False, "cpu")] if want_gpu else [(False, "cpu")]
 
+        dtw = _dtw_context(resolved) if word_timestamps else {}
+        if word_timestamps and not dtw:
+            log(f"Aviso: no hay preset de alineacion DTW para '{resolved}'; "
+                f"los tiempos por palabra seran menos precisos.")
+
         last_err = None
         for use_gpu, dev_name in attempts:
-            key = (resolved, use_gpu)
+            key = (resolved, use_gpu, bool(word_timestamps))
             if self.model is not None and self._key == key:
                 return self.active_device
             try:
@@ -158,7 +206,7 @@ class Backend:
                 model = Model(
                     resolved,
                     models_dir=_MODELS_DIR,
-                    context_params={"use_gpu": use_gpu},
+                    context_params={"use_gpu": use_gpu, **dtw},
                     redirect_whispercpp_logs_to=None,   # silenciar el ruido de ggml
                     n_threads=_perf_cores(),
                     print_realtime=False,
@@ -187,6 +235,7 @@ class Backend:
         cancel_check=None,      # callable -> True para abortar
         translate=False,        # True -> tarea 'translate' (SIEMPRE hacia ingles)
         log_cb=None,            # log_cb(msg) para avisos (VAD, traduccion)
+        word_timestamps=False,  # True -> ademas devuelve result['words']
     ):
         """
         Transcribe el archivo. Devuelve dict:
@@ -246,6 +295,12 @@ class Backend:
                 params["vad"] = True
                 params["vad_model_path"] = vad_path
 
+        # Un segmento por palabra: es la forma de sacar tiempos por palabra de
+        # whisper.cpp. Las frases se reconstruyen despues agrupando por
+        # puntuacion, asi que sigue habiendo segmentos normales igual.
+        if word_timestamps:
+            params.update(token_timestamps=True, max_len=1, split_on_word=True)
+
         collected = []
         parts = []
 
@@ -284,12 +339,55 @@ class Backend:
         if progress_cb:
             progress_cb(1.0, "Transcripcion completada.")
 
+        if word_timestamps:
+            words = [w for w in collected if w["text"]]
+            segments = group_words(words)
+            return {
+                "text": " ".join(w["text"] for w in words).strip(),
+                "segments": segments,
+                "words": words,
+                "language": detected,
+                "duration": total,
+            }
+
         return {
             "text": " ".join(parts).strip(),
             "segments": collected,
             "language": detected,
             "duration": total,
         }
+
+
+_SENT_END = (".", "?", "!", "…", ":", "؟", "。", "？", "！")
+
+
+def group_words(words, max_gap=0.7, max_words=40):
+    """
+    Reconstruye segmentos tipo frase a partir de palabras sueltas.
+
+    Con max_len=1 whisper.cpp devuelve un segmento por palabra, asi que las
+    frases hay que rearmarlas: se cierra en puntuacion final, en un silencio
+    largo, o al pasarse de largo (para que un audio sin puntuacion no genere
+    un unico segmento gigante).
+    """
+    segments = []
+    cur = []
+    for i, w in enumerate(words):
+        cur.append(w)
+        text = w["text"]
+        gap_next = (words[i + 1]["start"] - w["end"]) if i + 1 < len(words) else None
+        close = (text.endswith(_SENT_END)
+                 or (gap_next is not None and gap_next > max_gap)
+                 or len(cur) >= max_words
+                 or i == len(words) - 1)
+        if close:
+            segments.append({
+                "start": cur[0]["start"],
+                "end": cur[-1]["end"],
+                "text": " ".join(x["text"] for x in cur).strip(),
+            })
+            cur = []
+    return segments
 
 
 def _fmt_ts(seconds):

@@ -60,6 +60,55 @@ def decode_pcm16k(path, cancel_check=None, progress_cb=None):
     return pcm
 
 
+def detect_silences(pcm, min_dur=0.15, frame_ms=20, sample_rate=SAMPLE_RATE):
+    """
+    Silencios reales del audio, por energia RMS. Devuelve [{from, to, t, gap}].
+
+    No se pueden deducir de los tiempos por palabra: whisper.cpp los emite
+    contiguos (una palabra termina exactamente donde arranca la siguiente), asi
+    que ahi no hay huecos que encontrar aunque la persona haya hecho una pausa.
+    Esto mide el audio, que es la fuente de verdad.
+
+    El umbral es relativo al propio material: se toma el percentil 15 de la
+    energia como piso de ruido, para que funcione igual en una grabacion limpia
+    que en una con aire de fondo.
+    """
+    if pcm is None or len(pcm) == 0:
+        return []
+
+    n = max(1, int(sample_rate * frame_ms / 1000))
+    usable = (len(pcm) // n) * n
+    if usable < n:
+        return []
+    frames = pcm[:usable].reshape(-1, n)
+    rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+
+    floor = float(np.percentile(rms, 15))
+    peak = float(np.percentile(rms, 95))
+    if peak <= 1e-6:
+        return []
+    thresh = max(floor * 2.0, peak * 0.06)
+
+    quiet = rms < thresh
+    out = []
+    min_frames = max(1, int(round(min_dur * 1000 / frame_ms)))
+    i = 0
+    while i < len(quiet):
+        if not quiet[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(quiet) and quiet[j]:
+            j += 1
+        if j - i >= min_frames:
+            a = i * n / sample_rate
+            b = j * n / sample_rate
+            out.append({"from": round(a, 3), "to": round(b, 3),
+                        "t": round((a + b) / 2, 3), "gap": round(b - a, 3)})
+        i = j
+    return out
+
+
 def _resampled(resampler, frame):
     """
     Normaliza la salida de AudioResampler.resample(), que segun la version de

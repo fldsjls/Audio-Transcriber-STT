@@ -1,0 +1,146 @@
+"""
+Aplica un JSON de ediciones sobre el video original, con ffmpeg.
+
+El formato es a proposito de una sola primitiva: la lista de tramos que se
+CONSERVAN. Sacar muletillas, sacar silencios, armar un short o reordenar el
+discurso se reducen todos a eso, asi que el agente no tiene que aprender un
+lenguaje de edicion.
+
+    {"keep": [{"start": 0.0, "end": 12.4}, {"start": 15.2, "end": 30.0}]}
+
+Los tramos se aplican EN EL ORDEN DADO, asi que tambien sirven para reordenar.
+
+Se reencodifica en vez de copiar streams: copiando, ffmpeg solo puede cortar en
+keyframes (cada 2-10 s), y una edicion por palabra necesita precision de frame.
+"""
+import json
+import os
+import subprocess
+import sys
+
+from .ffmpeg_utils import get_ffmpeg_path
+
+# Fundido corto en cada empalme: evita el 'click' al pegar dos tramos de audio
+# que no arrancan en cero.
+JOIN_FADE = 0.015
+MAX_SEGMENTS = 400   # mas alla de esto el filter_complex se vuelve impracticable
+
+
+def load_edits(path):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    keep = data.get("keep") if isinstance(data, dict) else data
+    if not keep:
+        raise ValueError("El JSON de ediciones no tiene tramos en 'keep'.")
+    ranges = []
+    for i, r in enumerate(keep):
+        try:
+            a, b = float(r["start"]), float(r["end"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"Tramo {i} invalido: se esperaba {{start, end}}, llego {r!r}")
+        if b <= a:
+            raise ValueError(f"Tramo {i} vacio o invertido: start={a} end={b}")
+        ranges.append((a, b))
+    return ranges
+
+
+# Al usar filter_complex, ffmpeg NO auto-rota: descarta la matriz de rotacion
+# del contenedor y saca el video acostado, sin avisar. Hay que hornear el giro
+# en los pixeles. La convencion de 'rotation' es la de ffprobe.
+_TRANSPOSE = {90: "transpose=2", 180: "hflip,vflip", 270: "transpose=1"}
+
+
+def build_filter(ranges, has_audio=True, fade=JOIN_FADE, rotation=0):
+    """Arma el filter_complex de trim + concat para los tramos conservados."""
+    rot = _TRANSPOSE.get(rotation % 360 if rotation else 0, "")
+    rot = "," + rot if rot else ""
+    parts = []
+    labels = []
+    for i, (a, b) in enumerate(ranges):
+        parts.append(
+            f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS{rot}[v{i}]")
+        if has_audio:
+            dur = b - a
+            f = min(fade, dur / 4) if dur > 0 else 0
+            af = (f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS")
+            if f > 0:
+                af += (f",afade=t=in:st=0:d={f:.3f}"
+                       f",afade=t=out:st={max(0, dur - f):.3f}:d={f:.3f}")
+            parts.append(af + f"[a{i}]")
+            labels.append(f"[v{i}][a{i}]")
+        else:
+            labels.append(f"[v{i}]")
+
+    n = len(ranges)
+    if has_audio:
+        parts.append("".join(labels) + f"concat=n={n}:v=1:a=1[vout][aout]")
+    else:
+        parts.append("".join(labels) + f"concat=n={n}:v=1:a=0[vout]")
+    return ";".join(parts)
+
+
+def render(source, ranges, out_path, has_audio=True, crf=18, preset="medium",
+           log_cb=None, progress_cb=None, rotation=0):
+    """Renderiza los tramos conservados a `out_path`. Devuelve la ruta."""
+    def log(m):
+        if log_cb:
+            log_cb(m)
+
+    ffmpeg = get_ffmpeg_path()
+    if not ffmpeg:
+        raise RuntimeError(
+            "ffmpeg no esta disponible y hace falta para renderizar.\n"
+            "  macOS:   brew install ffmpeg\n"
+            "  Windows: winget install ffmpeg")
+
+    if len(ranges) > MAX_SEGMENTS:
+        raise RuntimeError(
+            f"{len(ranges)} tramos supera el maximo de {MAX_SEGMENTS}. "
+            f"Agrupa los tramos contiguos antes de renderizar.")
+
+    total = sum(b - a for a, b in ranges)
+    log(f"Renderizando {len(ranges)} tramo(s), {total:.1f}s de salida...")
+    if rotation:
+        log(f"Aplicando rotacion de {rotation}° del contenedor.")
+
+    cmd = [ffmpeg, "-y", "-noautorotate", "-i", source,
+           "-filter_complex", build_filter(ranges, has_audio, rotation=rotation),
+           "-map", "[vout]"]
+    if has_audio:
+        cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", preset,
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
+
+    creationflags = 0x08000000 if os.name == "nt" else 0
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          creationflags=creationflags)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg fallo:\n{proc.stderr[-1500:]}")
+    log(f"Listo: {out_path}")
+    return out_path
+
+
+def render_package(pkg_dir, edits_path, out_path, log_cb=None):
+    """Renderiza usando el manifest del paquete para saber fuente y audio."""
+    with open(os.path.join(pkg_dir, "manifest.json"), encoding="utf-8") as f:
+        m = json.load(f)
+    ranges = load_edits(edits_path)
+    return render(m["source"], ranges, out_path,
+                  has_audio=m.get("has_audio", True),
+                  rotation=m.get("rotation", 0), log_cb=log_cb)
+
+
+def _cli(argv):
+    if len(argv) < 4:
+        print("Uso:  python -m core.video_render <paquete> <edits.json> <salida.mp4>")
+        return 2
+    try:
+        render_package(argv[1], argv[2], argv[3], log_cb=lambda m: print(m))
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_cli(sys.argv))

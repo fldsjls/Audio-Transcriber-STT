@@ -126,7 +126,8 @@ class Backend:
         self._key = None          # (model_name, device, compute_type)
         self.active_device = None
 
-    def load(self, model_name=DEFAULT_MODEL, device="auto", log_cb=None):
+    def load(self, model_name=DEFAULT_MODEL, device="auto", log_cb=None,
+             word_timestamps=False):
         """
         Carga (o reutiliza) el modelo. device: 'auto' | 'gpu' | 'cpu'.
         Devuelve el dispositivo realmente usado ('cuda' o 'cpu').
@@ -179,6 +180,7 @@ class Backend:
         cancel_check=None,      # callable -> True para abortar
         translate=False,        # True -> tarea 'translate' (SIEMPRE hacia ingles)
         log_cb=None,            # aceptado por simetria con el backend whisper.cpp
+        word_timestamps=False,  # True -> ademas devuelve result['words']
     ):
         """
         Transcribe el archivo. Devuelve dict:
@@ -193,12 +195,14 @@ class Backend:
             vad_filter=vad_filter,
             beam_size=5,
             task="translate" if translate else "transcribe",
+            word_timestamps=word_timestamps,
         )
 
         total = info.duration or 0
         detected = info.language
         collected = []
         parts = []
+        words = []
 
         if progress_cb:
             lang_txt = f"idioma: {detected}" if detected else ""
@@ -210,6 +214,10 @@ class Backend:
             item = {"start": seg.start, "end": seg.end, "text": seg.text.strip()}
             collected.append(item)
             parts.append(item["text"])
+            for w in (getattr(seg, "words", None) or []):
+                txt = (w.word or "").strip()
+                if txt:
+                    words.append({"start": w.start, "end": w.end, "text": txt})
             if segment_cb:
                 segment_cb(seg.start, seg.end, item["text"])
             if progress_cb and total:
@@ -219,12 +227,15 @@ class Backend:
         if progress_cb:
             progress_cb(1.0, "Transcripcion completada.")
 
-        return {
+        result = {
             "text": " ".join(parts).strip(),
             "segments": collected,
             "language": detected,
             "duration": total,
         }
+        if word_timestamps:
+            result["words"] = words
+        return result
 
 
 def _fmt_ts(seconds):

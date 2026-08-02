@@ -26,7 +26,7 @@ from ui.history_panel import HistoryPanel
 from ui.terminal import TerminalPanel
 from ui import mdview
 from ui import transcript_view
-from core import downloader, exporters, media_meta, history
+from core import downloader, exporters, media_meta, history, video_index
 from core.transcriber import (Transcriber, AVAILABLE_MODELS, DEFAULT_MODEL,
                               DEVICE_CHOICES, GPU_LABEL, BACKEND_NAME,
                               TRANSLATE_FALLBACK, gpu_available, device_label,
@@ -364,13 +364,14 @@ class TranscriberApp(ctk.CTk):
         # Exportar
         exp = ctk.CTkFrame(right, fg_color="transparent")
         exp.grid(row=3, column=0, sticky="we", pady=(T.GAP, 0))
-        for i in range(6):
+        for i in range(7):
             exp.grid_columnconfigure(i, weight=1)
         specs = [
             ("Texto .txt", lambda: self._export("txt")),
             ("Subtitulos .srt", lambda: self._export("srt")),
             ("Resumen .md", lambda: self._export("md")),
             ("Resumen .pdf", lambda: self._export("pdf")),
+            ("Paquete video", self._export_video_package),
             ("Copiar", self._copy_active),
             ("Abrir carpeta", self._open_out_dir),
         ]
@@ -1190,6 +1191,89 @@ class TranscriberApp(ctk.CTk):
             self._stage(f"Guardado: {os.path.basename(path)}", T.OK)
         except Exception as e:
             messagebox.showerror(APP_TITLE, f"No se pudo guardar:\n{e}")
+
+    # ---------------- paquete de video (para editar con un agente) ----------
+    def _export_video_package(self):
+        """
+        Exporta transcripcion + indice por palabra + frames a una carpeta.
+
+        Necesita tiempos por palabra, que la transcripcion normal no calcula:
+        si el resultado actual no los tiene, se rehace la pasada de STT (en
+        Metal/CUDA son segundos) en vez de exportar un paquete a medias.
+        """
+        if self.busy:
+            return
+        ref = self._source_ref
+        if not ref or ref[0] == "url":
+            messagebox.showinfo(
+                APP_TITLE,
+                "El paquete de video necesita el archivo local.\n\n"
+                "Con una URL, primero descarga el video y abrilo en modo Video.")
+            return
+        path = ref[1]
+        if not (path and os.path.exists(path)):
+            messagebox.showwarning(APP_TITLE, "El archivo ya no esta en su ruta.")
+            return
+        if not self.result or not self.result.get("segments"):
+            return self._warn_empty("transcripcion")
+
+        cfg = {
+            "path": path,
+            "model": self.model_var.get(),
+            "device": DEVICE_CHOICES[self.device_var.get()],
+            "language": LANGUAGES[self.lang_var.get()],
+            "title": (self.meta or {}).get("title") or os.path.basename(path),
+        }
+        self.cancel_flag = False
+        self._set_busy(True)
+        self._ui(lambda: self.tabs.set("Registro"))
+        threading.Thread(target=self._video_package_worker, args=(cfg,), daemon=True).start()
+
+    def _video_package_worker(self, cfg):
+        try:
+            result = self.result
+            if not result.get("words"):
+                self._log("La transcripcion actual no tiene indice por palabra; "
+                          "se rehace con alineacion por palabra.")
+                self._stage("Alineando palabras...")
+                self._progress(0.0)
+                self.transcriber.load(cfg["model"], cfg["device"],
+                                      log_cb=self._log, word_timestamps=True)
+                result = self.transcriber.transcribe(
+                    cfg["path"], language=cfg["language"], word_timestamps=True,
+                    progress_cb=lambda f, s: self._progress(f, s),
+                    cancel_check=self._cancelled, log_cb=self._log)
+                if self._cancelled():
+                    return
+                self.result = result
+                segs = result["segments"]
+                self._enqueue(lambda: transcript_view.render_transcript(
+                    self.txt_transcript, segs, self._on_timestamp))
+
+            self._stage("Armando paquete de video...")
+            self._progress(None)
+            pkg = video_index.build_package(
+                cfg["path"], result, self.out_dir, title=cfg["title"],
+                meta={"model": cfg["model"]}, log_cb=self._log)
+
+            self._stage("Paquete de video listo.", T.OK)
+            self._progress(1.0, "Paquete de video listo.")
+            self._ui(lambda: messagebox.showinfo(
+                APP_TITLE, f"Paquete generado en:\n{pkg}\n\n"
+                           f"Abrilo con Claude Code: el README de adentro explica "
+                           f"el formato y como renderizar las ediciones."))
+            self._ui(lambda: open_path(pkg))
+        except Exception as e:
+            if self._cancelled():
+                self._log("Cancelado por el usuario.")
+                self._stage("Cancelado.", T.PEND)
+            else:
+                self._log("ERROR:\n" + traceback.format_exc())
+                self._stage("Error.", T.ERR)
+                self._ui(lambda: messagebox.showerror(
+                    APP_TITLE, f"No se pudo generar el paquete:\n{e}"))
+        finally:
+            self._ui(self._set_busy, False)
 
     def _ask_save(self, ext):
         return filedialog.asksaveasfilename(

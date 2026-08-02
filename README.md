@@ -53,6 +53,7 @@ A local-first desktop app that takes **raw audio, a video file, or a URL** and t
 | **Rendered Markdown** | In-app viewer | Headings, **bold**, bullets and lists rendered live — not raw `#` and `**` |
 | **Timestamps → see the moment** | Click `[mm:ss]` | **Video** → frame at that exact second · **URL** → browser at `&t=` · **audio** → system player |
 | **Translation** | Any target language | **→ English** rides Whisper's own `translate` task (free, same pass, exact timestamps). **→ anything else** goes through your agent CLI, line-aligned so subtitle timings survive |
+| **Video package** | Edit video with an agent | Word-level timings, real silence detection, and contact sheets of frames — so an agent can cut a video it never watched |
 | **Search** | Inside transcript / notes | Highlight, match counter, ▲▼ navigation |
 | **Ask the video** | Chat / Q&A tab | Ask *"what tools did they mention?"* — answered by your agent CLI, **citing `[mm:ss]`** |
 | **History** | Persistent, local | Every job auto-saved (transcript + notes + metadata + thumbnail); collapsible sidebar to reopen or delete |
@@ -176,6 +177,8 @@ Audio-Transcriber-STT/
 │   ├── audio_pcm.py        # PyAV → 16 kHz mono float32 (no ffmpeg required)
 │   ├── summarizer.py       # chunking + map-reduce + Chain-of-Density prompts + agent CLIs
 │   ├── translator.py       # line-aligned translation via agent CLI (keeps timestamps)
+│   ├── video_index.py      # video package: word index, silences, contact sheets
+│   ├── video_render.py     # applies a keep-ranges JSON with ffmpeg
 │   ├── downloader.py       # yt-dlp: metadata/preview + best-audio download
 │   ├── media_meta.py       # local cover art (mutagen) + video frame extraction (PyAV)
 │   ├── history.py          # file-based persistence of past jobs
@@ -205,6 +208,42 @@ Two whisper.cpp behaviours the app handles for you, both of which fail *silently
 > ⚠️ `large-v3-turbo` **cannot translate**. It is fine-tuned for transcription only, and asking it to translate returns mangled text without raising an error. The app detects this and offers to switch to `large-v3` before starting.
 
 > ⚠️ **VAD suppresses the translate task.** With the Silero VAD active, whisper.cpp ignores `translate` and transcribes instead. The app turns VAD off for English translation and logs it — so that run has no silence trimming, which is the trade you want over getting the source language back.
+
+## Video package — editing with an agent
+
+**Paquete video** exports a folder that lets an agent edit a video *without watching it*:
+
+```
+manifest.json    source, duration, fps, resolution, language
+words.json       [{i, t0, t1, w}]              every word with its in/out point
+segments.json    [{i, t0, t1, text, w0, w1}]   sentences, indexed into words.json
+cuts.json        [{t, gap, from, to, after_word}]  real silences = safe cut points
+transcript.txt   plain text with [mm:ss]
+frames/          contact sheets — grids of thumbnails with burned-in timecode
+README.md        the contract, so the agent knows what it is reading
+```
+
+The design constraint is the image budget. A single frame costs ~1000 tokens, so a 10-minute video at 1 fps would be ~600k tokens just to look at. Instead the package ships **contact sheets** — 25 moments per image, sized to the actual frame count — and the agent pulls full frames only where it needs them:
+
+```bash
+python -m core.video_index frame <package> 123.4
+```
+
+Cut points come from **RMS silence detection on the audio**, not from gaps between word timings: whisper.cpp emits contiguous word spans, so there are no gaps there to find even when the speaker clearly paused.
+
+The agent writes the edit as one primitive — the ranges to keep — and the app renders it:
+
+```json
+{"keep": [{"start": 0.0, "end": 12.4}, {"start": 15.2, "end": 30.0}]}
+```
+
+```bash
+python -m core.video_render <package> edits.json out.mp4
+```
+
+Removing filler words, dropping silences, cutting a short, or reordering the talk all reduce to that list. Rendering re-encodes rather than stream-copying, because copying can only cut on keyframes and word-level editing needs frame accuracy. Requires `ffmpeg` (`brew install ffmpeg`).
+
+`skills/video-package/SKILL.md` teaches an agent the workflow — copy it to `~/.claude/skills/` to have it available wherever you open a package.
 
 ## Roadmap
 

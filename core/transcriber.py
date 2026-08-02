@@ -107,7 +107,8 @@ class Transcriber:
     def model(self):
         return self._backend.model
 
-    def load(self, model_name=None, device="auto", log_cb=None):
+    def load(self, model_name=None, device="auto", log_cb=None,
+             word_timestamps=False):
         """
         Carga (o reutiliza) el modelo. device: 'auto' | 'gpu' | 'cpu'
         (se aceptan tambien los alias 'cuda' y 'metal').
@@ -119,11 +120,12 @@ class Transcriber:
         if model_name not in AVAILABLE_MODELS and log_cb:
             log_cb(f"Aviso: '{model_name}' no esta en la lista de {BACKEND_NAME}; "
                    f"se intentara igualmente.")
-        return self._backend.load(model_name, device, log_cb=log_cb)
+        return self._backend.load(model_name, device, log_cb=log_cb,
+                                  word_timestamps=word_timestamps)
 
     def transcribe(self, audio_path, language=None, vad_filter=True,
                    segment_cb=None, progress_cb=None, cancel_check=None,
-                   translate=False, log_cb=None):
+                   translate=False, log_cb=None, word_timestamps=False):
         """
         Transcribe el archivo. Devuelve dict:
           {text, segments:[{start,end,text}], language, duration}
@@ -140,4 +142,5 @@ class Transcriber:
             cancel_check=cancel_check,
             translate=translate,
             log_cb=log_cb,
+            word_timestamps=word_timestamps,
         )
