@@ -89,43 +89,75 @@ def _distance_m(a, b):
 
 
 # ---------------------------------------------------------------- agrupado
-def _fingerprint(m):
-    """Huella tecnica: mismo aparato con la misma configuracion."""
-    fps = m.get("fps")
-    return (m.get("stored_width"), m.get("stored_height"),
-            round(fps, 1) if fps else None, m.get("rotation"),
-            m.get("capture", {}).get("model"))
+def _model(c):
+    return (c.get("capture") or {}).get("model")
+
+
+def _format(c):
+    """Formato de grabacion: resolucion guardada + fps redondeado."""
+    fps = c.get("fps")
+    return (c.get("stored_width"), c.get("stored_height"),
+            round(fps, 1) if fps else None)
 
 
 def group_sessions(clips, max_gap_min=MAX_SESSION_GAP_MIN,
                    max_dist_m=MAX_SESSION_DIST_M):
     """
-    Asigna un numero de sesion a cada clip. Corta la sesion cuando cambia el
-    aparato, cuando la ubicacion se aleja, o cuando pasa demasiado tiempo.
+    Asigna un numero de sesion a cada clip, en orden cronologico.
+
+    Corta solo por señales de que es OTRA grabacion: cambio de aparato,
+    distancia geografica, o demasiado tiempo entre clips.
+
+    La resolucion NO corta. Antes si lo hacia, y en una grabacion real de 5
+    clips del mismo celular, en el mismo lugar, dentro de 33 minutos, un solo
+    clip filmado en 2.8K en vez de 4K parti la sesion en tres. Cambiar de
+    calidad a mitad de una grabacion es normal; irse a otro lado no.
     """
-    ordered = sorted(range(len(clips)),
-                     key=lambda i: clips[i].get("created_at") or "")
+    ordered = sorted(clips, key=lambda c: c.get("created_at") or "")
     session = 0
     prev = None
-    for i in ordered:
-        c = clips[i]
+    for c in ordered:
         if prev is not None:
-            corta = False
-            if _fingerprint(c) != _fingerprint(prev):
-                corta = True
+            ma, mb = _model(prev), _model(c)
+            corta = bool(ma and mb and ma != mb)   # sin metadata no se rompe
+
             t0, t1 = prev.get("created_at"), c.get("created_at")
             if t0 and t1:
                 gap = (_parse_time(t1) - _parse_time(t0)).total_seconds() / 60
                 if gap > max_gap_min:
                     corta = True
+
             d = _distance_m(prev.get("gps"), c.get("gps"))
             if d is not None and d > max_dist_m:
                 corta = True
+
             if corta:
                 session += 1
         c["session"] = session
         prev = c
-    return clips
+    return ordered
+
+
+def format_notes(clips):
+    """
+    Avisos por sesion cuando los clips no comparten formato.
+
+    No rompe la sesion, pero el agente necesita saberlo: el render normaliza
+    todo al formato del PRIMER tramo, asi que mezclar 4K con 2.8K cambia el
+    resultado segun con cual arranques.
+    """
+    notas = []
+    por_sesion = {}
+    for c in clips:
+        por_sesion.setdefault(c.get("session", 0), []).append(c)
+    for s, items in sorted(por_sesion.items()):
+        formatos = {_format(c) for c in items}
+        if len(formatos) > 1:
+            detalle = ", ".join(
+                f"{c['id']} ({c['width']}x{c['height']})" for c in items)
+            notas.append({"session": s, "clips": [c["id"] for c in items],
+                          "aviso": f"formatos distintos en la misma sesion: {detalle}"})
+    return notas
 
 
 def _norm(text):
@@ -233,16 +265,23 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
             log(f"    FALLO: {ex}")
             fallidos.append({"file": name, "error": str(ex)})
 
+    # Los clips quedan en orden CRONOLOGICO, no en el orden en que se
+    # eligieron: el numero de archivo no siempre sigue al de grabacion, y para
+    # editar importa el orden real de la toma.
     if clips:
-        group_sessions(clips)
+        clips = group_sessions(clips)
     retakes = find_retakes(clips) if clips else []
+    notas = format_notes(clips) if clips else []
     sesiones = sorted({c["session"] for c in clips}) if clips else []
     log(f"{len(clips)} clip(s) en {len(sesiones)} sesion(es); "
         f"{len(retakes)} grupo(s) de retomas.")
+    for n in notas:
+        log(f"  Aviso sesion {n['session']}: {n['aviso']}")
 
     index = {
         "title": title,
         "clips": clips,
+        "notes": notas,
         "sessions": [
             {"session": s,
              "clips": [c["id"] for c in clips if c["session"] == s],
@@ -259,6 +298,41 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
         f.write(_readme(index))
     log(f"Lote listo: {root}")
     return root
+
+
+def reindex(lote_dir, log_cb=None):
+    """
+    Recalcula sesiones, retomas y avisos de un lote ya generado.
+
+    El agrupamiento es puro calculo sobre el indice, asi que corregirlo no
+    justifica volver a transcribir todo. Reescribe lote.json y README.md.
+    """
+    def log(m):
+        if log_cb:
+            log_cb(m)
+
+    path = os.path.join(lote_dir, "lote.json")
+    with open(path, encoding="utf-8") as f:
+        idx = json.load(f)
+
+    clips = group_sessions(idx["clips"])
+    idx["clips"] = clips
+    idx["retakes"] = find_retakes(clips)
+    idx["notes"] = format_notes(clips)
+    idx["sessions"] = [
+        {"session": s,
+         "clips": [c["id"] for c in clips if c["session"] == s],
+         "duration": round(sum(c["duration"] for c in clips if c["session"] == s), 3)}
+        for s in sorted({c["session"] for c in clips})
+    ]
+
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(idx, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(lote_dir, "README.md"), "w", encoding="utf-8") as f:
+        f.write(_readme(idx))
+    log(f"Reindexado: {len(clips)} clip(s) en {len(idx['sessions'])} sesion(es), "
+        f"{len(idx['retakes'])} grupo(s) de retomas.")
+    return idx
 
 
 def _readme(idx):
@@ -282,6 +356,14 @@ def _readme(idx):
     fail = "\n".join(f"- `{f['file']}`: {f['error']}" for f in idx["failed"])
     fail = f"\n## Clips que fallaron\n\n{fail}\n" if idx["failed"] else ""
 
+    notas = idx.get("notes") or []
+    notas_md = ""
+    if notas:
+        cuerpo = "\n".join(f"- Sesion {n['session']}: {n['aviso']}" for n in notas)
+        notas_md = (f"\n## Avisos de formato\n\n{cuerpo}\n\n"
+                    f"El render normaliza todo al formato del PRIMER tramo de la "
+                    f"edicion, asi que con cual arrancas cambia el resultado.\n")
+
     return f"""# Lote — {idx['title']}
 
 {len(idx['clips'])} clip(s), {video_index.fmt_ts(idx['total_duration'])} en total,
@@ -291,6 +373,8 @@ Cada clip tiene su propio paquete completo (ver el `README.md` de adentro).
 `lote.json` tiene el indice con toda la metadata.
 
 ## Clips
+
+En orden de GRABACION, que no siempre coincide con el numero del archivo.
 
 | id | duracion | tamaño | sesion | grabado | dice |
 |---|---|---|---|---|---|
@@ -307,7 +391,7 @@ video.
 {ret}
 
 {ret_nota}
-
+{notas_md}
 ## Editar entre varios clips
 
 Cada tramo puede indicar de que clip sale. Sin `clip`, se usa el primero:
@@ -328,3 +412,16 @@ python -m core.video_render <este-lote> edits.json final.mp4
 Si los clips tienen distinta resolucion o fps, el render los normaliza al
 formato del primer tramo antes de concatenar.
 {fail}"""
+
+
+def _cli(argv):
+    if len(argv) >= 3 and argv[1] == "reindex":
+        reindex(argv[2], log_cb=lambda m: print(m))
+        return 0
+    print("Uso:  python -m core.video_batch reindex <carpeta-del-lote>")
+    return 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(_cli(sys.argv))
