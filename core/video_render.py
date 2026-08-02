@@ -24,6 +24,7 @@ from .ffmpeg_utils import get_ffmpeg_path
 # que no arrancan en cero.
 JOIN_FADE = 0.015
 MAX_SEGMENTS = 400   # mas alla de esto el filter_complex se vuelve impracticable
+MIN_RANGE = 0.04     # ~1 frame a 24 fps: menos que esto no produce video
 
 
 def load_edits(path):
@@ -79,13 +80,64 @@ def build_filter(ranges, has_audio=True, fade=JOIN_FADE, rotation=0):
     return ";".join(parts)
 
 
+def validate_ranges(ranges, duration, log=lambda _m: None):
+    """
+    Contrasta los tramos contra la duracion real. Devuelve los tramos usables.
+
+    Sin esto ffmpeg no protesta: un tramo entero fuera del video simplemente no
+    aporta nada y el render sale mas corto de lo pedido, sin un solo aviso. Un
+    agente lo leeria como que su edicion salio bien.
+    """
+    if not duration:
+        return list(ranges)
+
+    out, fuera, recortados, minimos = [], [], [], []
+    for a, b in ranges:
+        if a >= duration:
+            fuera.append((a, b))
+            continue
+        if b > duration:
+            recortados.append((b, duration))
+            b = duration
+        # Un tramo mas corto que un frame no produce video y hace fallar a
+        # ffmpeg con un error que no dice nada.
+        if b - a < MIN_RANGE:
+            minimos.append((a, b))
+            continue
+        out.append((a, b))
+
+    if fuera:
+        detalle = ", ".join(f"{a:.2f}-{b:.2f}s" for a, b in fuera[:5])
+        raise ValueError(
+            f"{len(fuera)} tramo(s) empiezan despues del final del video "
+            f"({duration:.2f}s): {detalle}. "
+            f"Corrige la lista en vez de renderizar una salida incompleta.")
+    for b, d in recortados:
+        log(f"Aviso: un tramo terminaba en {b:.2f}s y el video dura {d:.2f}s; se recorto.")
+    for a, b in minimos:
+        log(f"Aviso: se descarto un tramo de {b - a:.3f}s "
+            f"(minimo {MIN_RANGE}s, no alcanza para un frame).")
+    if not out:
+        raise ValueError(
+            f"No queda ningun tramo utilizable: todos caian fuera del video "
+            f"({duration:.2f}s) o eran mas cortos que {MIN_RANGE}s.")
+    return out
+
+
 def render(source, ranges, out_path, has_audio=True, crf=18, preset="medium",
-           log_cb=None, progress_cb=None, rotation=0):
+           log_cb=None, progress_cb=None, rotation=0, duration=None):
     """Renderiza los tramos conservados a `out_path`. Devuelve la ruta."""
     def log(m):
         if log_cb:
             log_cb(m)
 
+    if not os.path.isfile(source):
+        raise RuntimeError(
+            f"No se encuentra el video original:\n  {source}\n"
+            f"El paquete guarda la ruta absoluta: si moviste o renombraste el "
+            f"archivo, actualiza 'source' en manifest.json.")
+
+    ranges = validate_ranges(ranges, duration, log)
     ffmpeg = get_ffmpeg_path()
     if not ffmpeg:
         raise RuntimeError(
@@ -127,7 +179,8 @@ def render_package(pkg_dir, edits_path, out_path, log_cb=None):
     ranges = load_edits(edits_path)
     return render(m["source"], ranges, out_path,
                   has_audio=m.get("has_audio", True),
-                  rotation=m.get("rotation", 0), log_cb=log_cb)
+                  rotation=m.get("rotation", 0),
+                  duration=m.get("duration"), log_cb=log_cb)
 
 
 def _cli(argv):

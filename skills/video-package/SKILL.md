@@ -100,6 +100,21 @@ Reencodifica a H.264 CRF 18 con fundidos de 15 ms en cada empalme. No copia
 streams a proposito: copiando, ffmpeg solo puede cortar en keyframes (cada 2-10
 segundos) y una edicion por palabra necesita precision de frame.
 
+## Que valida el renderizador (y que no)
+
+Antes de invocar ffmpeg contrasta los tramos contra la duracion real:
+
+- Un tramo que **empieza despues del final** del video es un error y aborta. No
+  se descarta en silencio: si lo hiciera, la salida seria mas corta de lo
+  pedido y parecerian dos cosas iguales una edicion correcta y una rota.
+- Un tramo que **se pasa del final** se recorta y lo avisa.
+- Un tramo de **menos de 40 ms** (~1 frame) se descarta y lo avisa.
+- Si el video original **ya no esta en su ruta**, lo dice con la ruta que
+  esperaba, en vez de dejar salir el volcado de ffmpeg.
+
+Lo que NO valida: que los tramos tengan sentido narrativo, que no cortes a
+mitad de palabra, ni que el orden sea el que querias. Eso es tuyo.
+
 ## Verificar antes de entregar
 
 - [ ] La suma de los tramos conservados da la duracion que esperabas

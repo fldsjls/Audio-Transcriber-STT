@@ -343,11 +343,19 @@ def build_package(video_path, result, out_dir, title=None, meta=None,
         if log_cb:
             log_cb(m)
 
-    words = result.get("words")
+    # Dos fallas distintas que no hay que confundir: que falte la clave es un
+    # error de quien llama; que venga vacia es que el audio no tiene habla, y
+    # mandar a revisar word_timestamps en ese caso hace perder el tiempo.
+    if "words" not in result:
+        raise RuntimeError(
+            "El resultado no trae indice por palabra. Transcribe con "
+            "word_timestamps=True antes de exportar el paquete.")
+    words = result["words"]
     if not words:
         raise RuntimeError(
-            "El resultado no tiene indice por palabra. Transcribe con "
-            "word_timestamps=True antes de exportar el paquete.")
+            "No se detecto habla en el audio, asi que no hay nada que indexar. "
+            "Verifica que la fuente tenga voz y que el idioma seleccionado sea "
+            "el correcto.")
 
     title = title or os.path.splitext(os.path.basename(video_path))[0]
     pkg = os.path.join(out_dir, slugify(title) + "-paquete")
