@@ -7,13 +7,15 @@ import customtkinter as ctk
 
 from . import theme as T
 
-# Paleta de la onda shimmer (de oscuro a claro y vuelta).
-_WAVE = ["#273349", "#334155", "#3D4C63", "#334155"]
+# Onda shimmer en grises: es una animacion de carga, no un estado, asi que
+# se queda dentro de la escala neutra.
+_WAVE = ["#F3F3F3", "#EBEBEB", "#DEDEDE", "#EBEBEB"]
 
 
 class SkeletonPreview(ctk.CTkFrame):
     def __init__(self, master):
-        super().__init__(master, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        super().__init__(master, fg_color=T.BG, corner_radius=T.RADIUS,
+                         border_width=1, border_color=T.BORDER)
         self.grid_columnconfigure(1, weight=1)
         self._blocks = []
         self._anim = None

@@ -1,9 +1,12 @@
 """
 Audio Transcriber STT — App de escritorio para transcribir audio, video y URLs
-(YouTube y +1000 sitios) con faster-whisper local, y resumir por trozos usando
+(YouTube y +1000 sitios) con Whisper local, y resumir por trozos usando
 CLIs headless (claude / codex / opencode).
 
-Ejecutar:  python app.py
+El motor STT lo elige core.transcriber segun la plataforma: faster-whisper
+(CUDA) en Windows/Linux, whisper.cpp (Metal) en macOS.
+
+Ejecutar:  python app.py   (o ./run.sh / run.bat)
 """
 import os
 import sys
@@ -16,14 +19,19 @@ import customtkinter as ctk
 from tkinter import filedialog, messagebox
 
 from ui import theme as T
-from ui.widgets import PreviewCard
+from ui.widgets import (PreviewCard, StatusChip, SectionTitle,
+                        primary_button, ghost_button, danger_button, option_menu)
 from ui.skeleton import SkeletonPreview
 from ui.history_panel import HistoryPanel
+from ui.terminal import TerminalPanel
 from ui import mdview
 from ui import transcript_view
 from core import downloader, exporters, media_meta, history
-from core.transcriber import Transcriber, AVAILABLE_MODELS, gpu_available
-from core import summarizer
+from core.transcriber import (Transcriber, AVAILABLE_MODELS, DEFAULT_MODEL,
+                              DEVICE_CHOICES, GPU_LABEL, BACKEND_NAME,
+                              TRANSLATE_FALLBACK, gpu_available, device_label,
+                              is_gpu, supports_translate)
+from core import summarizer, translator
 
 APP_TITLE = "Audio Transcriber STT"
 AUDIO_EXTS = [("Audio", "*.mp3 *.wav *.m4a *.flac *.ogg *.opus *.aac *.wma"), ("Todos", "*.*")]
@@ -33,8 +41,29 @@ LANGUAGES = {
     "Auto (detectar)": None, "Espanol": "es", "Ingles": "en", "Portugues": "pt",
     "Frances": "fr", "Aleman": "de", "Italiano": "it", "Japones": "ja",
 }
-DEVICES = {"Auto": "auto", "GPU (CUDA)": "cuda", "CPU": "cpu"}
 DETAILS = {"Breve": "breve", "Detallado": "detallado", "Apuntes completos": "apuntes"}
+
+# Idioma de salida. El mecanismo cambia segun el destino y se elige solo:
+#   None -> no se traduce.
+#   "en" -> tarea 'translate' del propio Whisper: gratis, misma pasada, y los
+#           timestamps salen exactos. Whisper SOLO traduce hacia ingles.
+#   otro -> se transcribe normal y despues se traduce con la CLI del agente.
+OUTPUT_LANGS = {
+    "Sin traducir": None, "Ingles": "en", "Espanol": "es", "Portugues": "pt",
+    "Frances": "fr", "Aleman": "de", "Italiano": "it", "Japones": "ja",
+}
+
+
+def open_path(path):
+    """Abre un archivo o carpeta con la app por defecto del sistema."""
+    if os.name == "nt":
+        os.startfile(path)  # noqa: F821  (solo existe en Windows)
+    elif sys.platform == "darwin":
+        import subprocess
+        subprocess.Popen(["open", path])
+    else:
+        import subprocess
+        subprocess.Popen(["xdg-open", path])
 
 _QA_PROMPT = """Eres un asistente que responde preguntas SOBRE la transcripcion de un audio/video.
 
@@ -97,51 +126,69 @@ class TranscriberApp(ctk.CTk):
     # ---------------- construccion de UI ----------------
     def _build(self):
         # col0 = sidebar historial (colapsable) · col1 = panel · col2 = salida
+        self.configure(fg_color=T.BG)
         self.grid_columnconfigure(0, weight=0, minsize=0)
         self.grid_columnconfigure(1, weight=0, minsize=500)
         self.grid_columnconfigure(2, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)   # fila 0 = topbar, fila 1 = linea
 
-        # Header
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, columnspan=3, sticky="we", padx=T.PAD, pady=(T.PAD, 6))
-        header.grid_columnconfigure(1, weight=1)
+        # --- Barra superior (54px) + linea divisoria ---
+        top = ctk.CTkFrame(self, fg_color=T.BG, corner_radius=0, height=T.TOPBAR_H)
+        top.grid(row=0, column=0, columnspan=3, sticky="we")
+        top.grid_propagate(False)
+        top.grid_columnconfigure(2, weight=1)
+
         self.btn_history = ctk.CTkButton(
-            header, text="☰  Historial", width=120, height=34, font=T.font(12, "bold"),
-            fg_color=T.SURFACE, hover_color=T.MUTED, command=self._toggle_history)
-        self.btn_history.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 12))
-        ctk.CTkLabel(header, text="Audio Transcriber", font=T.font(22, "bold"),
-                     text_color=T.FG).grid(row=0, column=1, sticky="w")
-        ctk.CTkLabel(header, text="audio · video · YouTube  →  transcripcion + resumen",
-                     font=T.font(12), text_color=T.FG_MUTED).grid(row=1, column=1, sticky="w")
-        dev = "GPU (CUDA)" if gpu_available() else "CPU"
-        self.device_badge = ctk.CTkLabel(
-            header, text=f"  ● {dev}  ", font=T.font(12, "bold"),
-            fg_color=T.SURFACE, corner_radius=8,
-            text_color=T.ACCENT if gpu_available() else T.WARN,
-        )
-        self.device_badge.grid(row=0, column=2, rowspan=2, sticky="e", padx=(0, 4))
+            top, text="☰  Historial", width=104, height=28, font=T.font(12),
+            corner_radius=T.RADIUS_BTN, fg_color="transparent", hover_color=T.BG_SUBTLE,
+            text_color=T.TEXT, border_width=1, border_color=T.BORDER,
+            command=self._toggle_history)
+        self.btn_history.grid(row=0, column=0, padx=(T.PAD, 14), pady=13)
+
+        brand = ctk.CTkFrame(top, fg_color="transparent")
+        brand.grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(brand, text="Audio Transcriber", font=T.font(14, "bold"),
+                     text_color=T.TEXT).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(brand, text="audio · video · YouTube", font=T.font(12),
+                     text_color=T.TEXT_FAINT).grid(row=0, column=1, sticky="w", padx=(8, 0))
+
+        chips = ctk.CTkFrame(top, fg_color="transparent")
+        chips.grid(row=0, column=3, sticky="e", padx=(0, T.PAD))
+        self.device_badge = StatusChip(
+            chips, text=GPU_LABEL if gpu_available() else "CPU",
+            state="ok" if gpu_available() else "pend")
+        self.device_badge.grid(row=0, column=0, padx=(0, 6))
+        StatusChip(chips, text=BACKEND_NAME, state="none").grid(row=0, column=1)
+
+        line = ctk.CTkFrame(self, height=1, fg_color=T.BORDER, corner_radius=0)
+        line.grid(row=1, column=0, columnspan=3, sticky="we")
 
         # Sidebar de historial (oculto por defecto)
         self.sidebar = HistoryPanel(self, on_open=self._open_history, on_delete=lambda _id: None)
-        self.sidebar.grid(row=1, column=0, sticky="nsew", padx=(T.PAD, 8), pady=(0, T.PAD))
+        self.sidebar.grid(row=2, column=0, sticky="nsew", padx=(T.PAD, 8), pady=(T.PAD, T.PAD))
         self.sidebar.grid_remove()
 
         self._build_left()
         self._build_right()
 
     def _build_left(self):
-        left = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        left.grid(row=1, column=1, sticky="nsew", padx=(T.PAD, 8), pady=(0, T.PAD))
+        left = ctk.CTkScrollableFrame(
+            self, fg_color="transparent", scrollbar_button_color=T.BG_CARD,
+            scrollbar_button_hover_color=T.BORDER_HOV)
+        left.grid(row=2, column=1, sticky="nsew", padx=(T.PAD, 8), pady=(T.PAD, T.PAD))
         left.grid_columnconfigure(0, weight=1)
         r = 0
 
         # Selector de modo
+        # Segmentado a la macOS: pastilla blanca sobre riel gris. CTk usa un solo
+        # text_color para ambos estados, asi que el seleccionado NO puede ser negro
+        # (quedaria texto negro sobre negro): se distingue por elevacion, no por color.
         self.mode_seg = ctk.CTkSegmentedButton(
             left, values=["Audio", "Video", "URL"], command=self._set_mode,
-            font=T.font(13, "bold"), selected_color=T.ACCENT, selected_hover_color=T.ACCENT_HOV,
-            unselected_color=T.SURFACE, unselected_hover_color=T.MUTED,
-            fg_color=T.SURFACE, text_color=T.FG, height=36,
+            font=T.font(13), selected_color=T.BG, selected_hover_color=T.BG,
+            unselected_color=T.BG_SUBTLE, unselected_hover_color=T.BG_CARD,
+            fg_color=T.BG_SUBTLE, text_color=T.TEXT, text_color_disabled=T.TEXT_FAINT,
+            corner_radius=T.RADIUS_BTN, border_width=2, height=34,
         )
         self.mode_seg.set("URL")
         self.mode_seg.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
@@ -151,15 +198,16 @@ class TranscriberApp(ctk.CTk):
         in_frame.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
         in_frame.grid_columnconfigure(0, weight=1)
         self.input_entry = ctk.CTkEntry(
-            in_frame, font=T.font(13), height=40, fg_color=T.MUTED, border_color=T.BORDER,
+            in_frame, font=T.font(13), height=38, fg_color=T.BG, text_color=T.TEXT,
+            border_color=T.BORDER, border_width=1, corner_radius=T.RADIUS_BTN,
             placeholder_text="Pega una URL (YouTube, etc.)",
+            placeholder_text_color=T.TEXT_FAINT,
         )
         self.input_entry.grid(row=0, column=0, sticky="we", padx=(0, 8))
         self.input_entry.bind("<Return>", lambda e: self._primary_input_action())
-        self.input_btn = ctk.CTkButton(
-            in_frame, text="Cargar", width=110, height=40, font=T.font(13, "bold"),
-            fg_color=T.SURFACE_2, hover_color=T.MUTED, command=self._primary_input_action,
-        )
+        self.input_entry.bind("<KeyRelease>", lambda e: self._sync_actions())
+        self.input_btn = ghost_button(in_frame, "Cargar", self._primary_input_action,
+                                      height=38, width=104)
         self.input_btn.grid(row=0, column=1)
 
         # Preview (contenedor que conmuta skeleton <-> tarjeta)
@@ -171,123 +219,141 @@ class TranscriberApp(ctk.CTk):
         self.preview.grid(row=0, column=0, sticky="we")
 
         # Opciones
-        opt = ctk.CTkFrame(left, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        opt = ctk.CTkFrame(left, fg_color=T.BG, corner_radius=T.RADIUS,
+                           border_width=1, border_color=T.BORDER)
         opt.grid(row=r, column=0, sticky="we", pady=(0, T.GAP)); r += 1
         opt.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(opt, text="Opciones", font=T.font(14, "bold"), text_color=T.FG).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=T.PAD, pady=(T.PAD, 6))
+        SectionTitle(opt, "Opciones").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=T.PAD, pady=(T.PAD, 8))
 
-        self.model_var = ctk.StringVar(value="large-v3")
+        self.model_var = ctk.StringVar(value=DEFAULT_MODEL)
         self.lang_var = ctk.StringVar(value="Auto (detectar)")
+        self.outlang_var = ctk.StringVar(value="Sin traducir")
         self.device_var = ctk.StringVar(value="Auto")
         self._opt_row(opt, 1, "Modelo STT", self.model_var, AVAILABLE_MODELS)
-        self._opt_row(opt, 2, "Idioma", self.lang_var, list(LANGUAGES.keys()))
-        self._opt_row(opt, 3, "Dispositivo", self.device_var, list(DEVICES.keys()))
+        self._opt_row(opt, 2, "Idioma del audio", self.lang_var, list(LANGUAGES.keys()))
+        self._opt_row(opt, 3, "Idioma de salida", self.outlang_var,
+                      list(OUTPUT_LANGS.keys()), command=self._toggle_engine)
+        self._opt_row(opt, 4, "Dispositivo", self.device_var, list(DEVICE_CHOICES.keys()))
 
         # Resumen
         sum_row = ctk.CTkFrame(opt, fg_color="transparent")
-        sum_row.grid(row=4, column=0, columnspan=2, sticky="we", padx=T.PAD, pady=(6, 4))
+        sum_row.grid(row=5, column=0, columnspan=2, sticky="we", padx=T.PAD, pady=(6, 4))
         sum_row.grid_columnconfigure(1, weight=1)
         self.summarize_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(sum_row, text="Generar resumen", variable=self.summarize_var,
-                      font=T.font(13), progress_color=T.ACCENT,
+                      font=T.font(13), text_color=T.TEXT, progress_color=T.PRIMARY,
+                      fg_color=T.BG_CARD, button_color=T.BG, button_hover_color=T.BG,
                       command=self._toggle_engine).grid(row=0, column=0, sticky="w")
         self.engine_var = ctk.StringVar(value="claude")
-        self.engine_menu = ctk.CTkOptionMenu(
-            sum_row, values=summarizer.ENGINES, variable=self.engine_var, width=140,
-            font=T.font(12), fg_color=T.MUTED, button_color=T.SURFACE_2,
-            button_hover_color=T.BORDER, dropdown_fg_color=T.SURFACE,
-        )
+        self.engine_menu = option_menu(sum_row, summarizer.ENGINES, self.engine_var, width=140)
         self.engine_menu.grid(row=0, column=1, sticky="e")
 
         # Nivel de detalle del resumen
-        ctk.CTkLabel(sum_row, text="Detalle", font=T.font(12), text_color=T.FG_MUTED).grid(
+        ctk.CTkLabel(sum_row, text="Detalle", font=T.font(13), text_color=T.TEXT_MUTED).grid(
             row=1, column=0, sticky="w", pady=(8, 0))
         self.detail_var = ctk.StringVar(value="Detallado")
-        self.detail_menu = ctk.CTkOptionMenu(
-            sum_row, values=list(DETAILS.keys()), variable=self.detail_var, width=180,
-            font=T.font(12), fg_color=T.MUTED, button_color=T.SURFACE_2,
-            button_hover_color=T.BORDER, dropdown_fg_color=T.SURFACE,
-        )
+        self.detail_menu = option_menu(sum_row, list(DETAILS.keys()), self.detail_var, width=180)
         self.detail_menu.grid(row=1, column=1, sticky="e", pady=(8, 0))
-        ctk.CTkLabel(opt, text="", height=2).grid(row=5, column=0)
+        ctk.CTkLabel(opt, text="", height=2).grid(row=6, column=0)
 
-        # Acciones
+        # Acciones. Un solo boton primario: el que la mayoria va a apretar.
         act = ctk.CTkFrame(left, fg_color="transparent")
         act.grid(row=r, column=0, sticky="we", pady=(2, 0)); r += 1
         act.grid_columnconfigure((0, 1), weight=1)
-        self.btn_transcribe = ctk.CTkButton(
-            act, text="Transcribir", height=46, font=T.font(14, "bold"),
-            fg_color=T.SURFACE_2, hover_color=T.MUTED,
-            command=lambda: self._start(do_summary=False))
+        self.btn_transcribe = ghost_button(
+            act, "Solo transcribir", lambda: self._start(do_summary=False), height=44)
         self.btn_transcribe.grid(row=0, column=0, sticky="we", padx=(0, 6))
-        self.btn_full = ctk.CTkButton(
-            act, text="Transcribir + Resumir", height=46, font=T.font(14, "bold"),
-            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG,
-            command=lambda: self._start(do_summary=True))
+        self.btn_full = primary_button(
+            act, "Transcribir + Resumir", lambda: self._start(do_summary=True),
+            height=44, font=T.font(14, "bold"))
         self.btn_full.grid(row=0, column=1, sticky="we", padx=(6, 0))
-        self.btn_cancel = ctk.CTkButton(
-            act, text="Cancelar", height=46, font=T.font(13, "bold"),
-            fg_color=T.DANGER, hover_color="#B91C1C", command=self._cancel)
+        self.btn_cancel = danger_button(act, "Cancelar", self._cancel, height=44)
+        self._sync_actions()
 
-    def _opt_row(self, parent, row, label, var, values):
-        ctk.CTkLabel(parent, text=label, font=T.font(13), text_color=T.FG_MUTED).grid(
+    def _opt_row(self, parent, row, label, var, values, command=None):
+        ctk.CTkLabel(parent, text=label, font=T.font(13), text_color=T.TEXT_MUTED).grid(
             row=row, column=0, sticky="w", padx=(T.PAD, 8), pady=4)
-        ctk.CTkOptionMenu(
-            parent, values=values, variable=var, font=T.font(12), width=220,
-            fg_color=T.MUTED, button_color=T.SURFACE_2, button_hover_color=T.BORDER,
-            dropdown_fg_color=T.SURFACE, dropdown_hover_color=T.MUTED,
-        ).grid(row=row, column=1, sticky="e", padx=(0, T.PAD), pady=4)
+        menu = option_menu(parent, values, var, width=220)
+        if command:
+            menu.configure(command=lambda _v: command())
+        menu.grid(row=row, column=1, sticky="e", padx=(0, T.PAD), pady=4)
+        return menu
+
+    def _sync_actions(self):
+        """
+        El texto del boton refleja lo que va a pasar. Un boton que siempre dice
+        lo mismo desperdicia el mejor lugar de la interfaz.
+        """
+        if self.busy:
+            return
+        ready = bool(self.source_path) if self.mode != "URL" else \
+            bool(self.input_entry.get().strip())
+        self.btn_full.configure(
+            text="Transcribir + Resumir" if ready else "Carga una fuente",
+            state="normal" if ready else "disabled")
+        self.btn_transcribe.configure(state="normal" if ready else "disabled")
 
     def _build_right(self):
         right = ctk.CTkFrame(self, fg_color="transparent")
-        right.grid(row=1, column=2, sticky="nsew", padx=(8, T.PAD), pady=(0, T.PAD))
+        right.grid(row=2, column=2, sticky="nsew", padx=(8, T.PAD), pady=(T.PAD, T.PAD))
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(2, weight=1)
 
-        # Progreso
-        prog = ctk.CTkFrame(right, fg_color=T.SURFACE, corner_radius=T.RADIUS)
+        # Progreso: estado a la izquierda, dato mono a la derecha, barra de 2px.
+        prog = ctk.CTkFrame(right, fg_color="transparent")
         prog.grid(row=0, column=0, sticky="we", pady=(0, T.GAP))
         prog.grid_columnconfigure(0, weight=1)
-        self.stage_label = ctk.CTkLabel(prog, text="Listo.", font=T.font(13, "bold"),
-                                        text_color=T.FG, anchor="w")
-        self.stage_label.grid(row=0, column=0, sticky="we", padx=T.PAD, pady=(T.PAD, 4))
-        self.progress = ctk.CTkProgressBar(prog, height=10, progress_color=T.ACCENT,
-                                           fg_color=T.MUTED)
-        self.progress.grid(row=1, column=0, sticky="we", padx=T.PAD, pady=(0, T.PAD))
+        self.stage_label = ctk.CTkLabel(prog, text="Listo.", font=T.font(13),
+                                        text_color=T.TEXT, anchor="w")
+        self.stage_label.grid(row=0, column=0, sticky="we", pady=(0, 6))
+        self.progress_txt = ctk.CTkLabel(prog, text="", font=T.mono(11),
+                                         text_color=T.TEXT_MUTED, anchor="e")
+        self.progress_txt.grid(row=0, column=1, sticky="e", pady=(0, 6))
+        self.progress = ctk.CTkProgressBar(prog, height=2, corner_radius=0,
+                                           progress_color=T.OK, fg_color=T.BORDER)
+        self.progress.grid(row=1, column=0, columnspan=2, sticky="we")
         self.progress.set(0)
 
         # Buscador (opera sobre la pestaña activa)
-        search = ctk.CTkFrame(right, fg_color=T.SURFACE, corner_radius=T.RADIUS)
-        search.grid(row=1, column=0, sticky="we", pady=(0, T.GAP))
+        search = ctk.CTkFrame(right, fg_color="transparent")
+        search.grid(row=1, column=0, sticky="we", pady=(T.GAP, T.GAP))
         search.grid_columnconfigure(0, weight=1)
         self.search_entry = ctk.CTkEntry(
-            search, placeholder_text="🔍  Buscar en la pestaña activa...",
-            font=T.font(12), height=34, fg_color=T.MUTED, border_color=T.BORDER)
-        self.search_entry.grid(row=0, column=0, sticky="we", padx=(T.PAD, 8), pady=8)
+            search, placeholder_text="Buscar en la pestaña activa...",
+            placeholder_text_color=T.TEXT_FAINT, text_color=T.TEXT,
+            font=T.font(12), height=32, fg_color=T.BG, border_color=T.BORDER,
+            border_width=1, corner_radius=T.RADIUS_BTN)
+        self.search_entry.grid(row=0, column=0, sticky="we", padx=(0, 8))
         self.search_entry.bind("<Return>", lambda e: self._search_next())
         self.search_entry.bind("<KeyRelease>", self._search_key)
-        self.search_count = ctk.CTkLabel(search, text="", font=T.font(11),
-                                         text_color=T.FG_MUTED, width=54)
-        self.search_count.grid(row=0, column=1, padx=2)
-        ctk.CTkButton(search, text="▲", width=34, height=34, command=self._search_prev,
-                      fg_color=T.SURFACE_2, hover_color=T.MUTED).grid(row=0, column=2, padx=2, pady=8)
-        ctk.CTkButton(search, text="▼", width=34, height=34, command=self._search_next,
-                      fg_color=T.SURFACE_2, hover_color=T.MUTED).grid(
-            row=0, column=3, padx=(2, T.PAD), pady=8)
+        self.search_count = ctk.CTkLabel(search, text="", font=T.mono(11),
+                                         text_color=T.TEXT_MUTED, width=48)
+        self.search_count.grid(row=0, column=1, padx=(0, 6))
+        ghost_button(search, "▲", self._search_prev, height=32, width=32,
+                     font=T.font(11)).grid(row=0, column=2, padx=(0, 4))
+        ghost_button(search, "▼", self._search_next, height=32, width=32,
+                     font=T.font(11)).grid(row=0, column=3)
 
         # Tabs de salida
         self.tabs = ctk.CTkTabview(
-            right, fg_color=T.SURFACE, segmented_button_selected_color=T.ACCENT,
-            segmented_button_selected_hover_color=T.ACCENT_HOV,
-            segmented_button_unselected_color=T.SURFACE, text_color=T.FG,
+            right, fg_color=T.BG, border_width=1, border_color=T.BORDER,
+            corner_radius=T.RADIUS,
+            segmented_button_selected_color=T.BG,
+            segmented_button_selected_hover_color=T.BG,
+            segmented_button_unselected_color=T.BG_SUBTLE,
+            segmented_button_unselected_hover_color=T.BG_CARD,
+            segmented_button_fg_color=T.BG_SUBTLE,
+            segmented_button_font=T.font(13),
+            text_color=T.TEXT, text_color_disabled=T.TEXT_FAINT,
         )
         self.tabs.grid(row=2, column=0, sticky="nsew")
         for name in ("Transcripcion", "Resumen", "Preguntar", "Registro"):
             self.tabs.add(name)
         self.txt_transcript = self._make_textbox(self.tabs.tab("Transcripcion"))
         self.txt_summary = self._make_textbox(self.tabs.tab("Resumen"))
-        self.txt_log = self._make_textbox(self.tabs.tab("Registro"), mono=True)
+        self.terminal = self._build_log_tab(self.tabs.tab("Registro"))
+        self.txt_log = self.terminal.textbox
         self._build_chat_tab(self.tabs.tab("Preguntar"))
         self._search = {
             "Transcripcion": transcript_view.SearchController(self.txt_transcript),
@@ -309,45 +375,58 @@ class TranscriberApp(ctk.CTk):
             ("Abrir carpeta", self._open_out_dir),
         ]
         for i, (label, cmd) in enumerate(specs):
-            ctk.CTkButton(exp, text=label, height=34, font=T.font(12),
-                          fg_color=T.SURFACE, hover_color=T.MUTED, command=cmd).grid(
-                row=0, column=i, sticky="we", padx=3)
+            # width chico: deja que el grid los estire y, con el sidebar abierto,
+            # que se encojan en vez de cortar la etiqueta.
+            ghost_button(exp, label, cmd, height=32, width=60, font=T.font(12)).grid(
+                row=0, column=i, sticky="we", padx=(0 if i == 0 else 3, 0))
+
+    def _build_log_tab(self, tab):
+        """El registro va en un terminal: es lo que se mira mientras algo corre."""
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
+        term = TerminalPanel(tab, title="registro")
+        term.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        return term
 
     def _build_chat_tab(self, tab):
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(0, weight=1)
         fam = T._pick_font_family()
-        self.txt_chat = ctk.CTkTextbox(tab, font=ctk.CTkFont(family=fam, size=12), wrap="word",
-                                       fg_color=T.BG, text_color=T.FG, border_width=0, undo=False)
-        self.txt_chat.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=6, pady=6)
+        self.txt_chat = ctk.CTkTextbox(
+            tab, font=ctk.CTkFont(family=fam, size=12), wrap="word", fg_color=T.BG,
+            text_color=T.TEXT, border_width=0, undo=False,
+            scrollbar_button_color=T.BG_CARD, scrollbar_button_hover_color=T.BORDER_HOV)
+        self.txt_chat.grid(row=0, column=0, columnspan=2, sticky="nsew", padx=10, pady=10)
         self.txt_chat.configure(state="disabled")
 
         inp = ctk.CTkFrame(tab, fg_color="transparent")
-        inp.grid(row=1, column=0, sticky="we", padx=6, pady=(0, 6))
+        inp.grid(row=1, column=0, sticky="we", padx=10, pady=(0, 10))
         inp.grid_columnconfigure(0, weight=1)
         self.chat_entry = ctk.CTkEntry(
             inp, placeholder_text="Pregunta sobre el video (ej: ¿qué herramientas mencionó?)...",
-            font=T.font(12), height=38, fg_color=T.MUTED, border_color=T.BORDER)
+            placeholder_text_color=T.TEXT_FAINT, text_color=T.TEXT,
+            font=T.font(12), height=38, fg_color=T.BG, border_color=T.BORDER,
+            border_width=1, corner_radius=T.RADIUS_BTN)
         self.chat_entry.grid(row=0, column=0, sticky="we", padx=(0, 8))
         self.chat_entry.bind("<Return>", lambda e: self._chat_send())
-        self.chat_send_btn = ctk.CTkButton(
-            inp, text="Preguntar", width=110, height=38, font=T.font(13, "bold"),
-            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG,
-            command=self._chat_send)
+        self.chat_send_btn = primary_button(inp, "Preguntar", self._chat_send,
+                                            height=38, width=110)
         self.chat_send_btn.grid(row=0, column=1)
         self._render_chat()
 
     def _make_textbox(self, parent, mono=False):
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(0, weight=1)
-        fam = "Consolas" if mono else T._pick_font_family()
+        fam = T._pick_mono_family() if mono else T._pick_font_family()
         # undo=False evita construir la pila de undo en cada insercion (mas rapido
         # con textos largos). El texto se divide en muchas lineas cortas (ver
         # _finalize_transcript / streaming) para que Tk no tenga que re-envolver una
         # sola linea logica gigante en cada scroll (causa principal del lag).
         tb = ctk.CTkTextbox(parent, font=ctk.CTkFont(family=fam, size=12), wrap="word",
-                            fg_color=T.BG, text_color=T.FG, border_width=0, undo=False)
-        tb.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+                            fg_color=T.BG, text_color=T.TEXT, border_width=0, undo=False,
+                            scrollbar_button_color=T.BG_CARD,
+                            scrollbar_button_hover_color=T.BORDER_HOV)
+        tb.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
         tb.configure(state="disabled")
         return tb
 
@@ -401,10 +480,11 @@ class TranscriberApp(ctk.CTk):
         tb.configure(state="disabled")
 
     def _log(self, msg):
-        self._ui(self._append_text, self.txt_log, msg.rstrip() + "\n")
+        # El terminal colorea cada linea segun su nivel (ok / aviso / error).
+        self._ui(self.terminal.append, msg.rstrip() + "\n")
 
     def _stage(self, text, color=None):
-        c = color or T.FG
+        c = color or T.TEXT
         self._enqueue(lambda: self.stage_label.configure(text=text, text_color=c))
 
     def _progress(self, frac, status=None):
@@ -417,14 +497,17 @@ class TranscriberApp(ctk.CTk):
                 self._prog_mode = "indeterminate"
                 self.progress.configure(mode="indeterminate")
                 self.progress.start()
+            self.progress_txt.configure(text="")
         else:
             if self._prog_mode == "indeterminate":
                 self._prog_mode = "determinate"
                 self.progress.stop()
                 self.progress.configure(mode="determinate")
-            self.progress.set(max(0.0, min(1.0, frac)))
+            frac = max(0.0, min(1.0, frac))
+            self.progress.set(frac)
+            self.progress_txt.configure(text=f"{frac:.0%}")
         if status:
-            self.stage_label.configure(text=status, text_color=T.FG)
+            self.stage_label.configure(text=status, text_color=T.TEXT)
 
     # ---------------- modo de entrada ----------------
     def _set_mode(self, mode):
@@ -446,6 +529,7 @@ class TranscriberApp(ctk.CTk):
         self._source_ref = None
         self._hide_skeleton()
         self.preview.show_hint()
+        self._sync_actions()
 
     # ---- skeleton <-> preview ----
     def _show_skeleton(self):
@@ -478,6 +562,7 @@ class TranscriberApp(ctk.CTk):
         self.source_path = path
         self.input_entry.delete(0, "end")
         self.input_entry.insert(0, path)
+        self._sync_actions()
         self._probe_local(path)
 
     # ---- probe unificado (corre en hilo, muestra skeleton) ----
@@ -536,9 +621,50 @@ class TranscriberApp(ctk.CTk):
             self._ui(lambda: self.input_btn.configure(state="normal"))
 
     def _toggle_engine(self):
-        state = "normal" if self.summarize_var.get() else "disabled"
-        self.engine_menu.configure(state=state)
-        self.detail_menu.configure(state=state)
+        # El motor tambien lo usa la traduccion a idiomas distintos del ingles,
+        # asi que no se deshabilita solo por apagar el resumen.
+        on = self.summarize_var.get()
+        needs_agent = OUTPUT_LANGS.get(self.outlang_var.get()) not in (None, "en")
+        self.engine_menu.configure(state="normal" if (on or needs_agent) else "disabled")
+        self.detail_menu.configure(state="normal" if on else "disabled")
+
+    # ---------------- traduccion ----------------
+    def _check_translation(self, out_lang):
+        """
+        Valida que se pueda traducir al destino pedido. Devuelve False para
+        abortar el arranque.
+
+        El guard importante es el de turbo: con task='translate' NO falla, chorrea
+        texto roto en el idioma original. Sin este aviso el usuario se llevaria
+        basura creyendo que tradujo.
+        """
+        if out_lang is None:
+            return True
+
+        if out_lang == "en":
+            model = self.model_var.get()
+            if not supports_translate(model):
+                ok = messagebox.askyesno(
+                    APP_TITLE,
+                    f"El modelo '{model}' no sabe traducir: esta entrenado solo para\n"
+                    f"transcribir, y si se le pide traduccion devuelve texto roto\n"
+                    f"(sin dar error).\n\n"
+                    f"¿Cambiar a '{TRANSLATE_FALLBACK}' para esta transcripcion?")
+                if not ok:
+                    return False
+                self.model_var.set(TRANSLATE_FALLBACK)
+            return True
+
+        # Cualquier otro idioma va por la CLI del agente.
+        engine = self.engine_var.get()
+        if not summarizer.engine_available(engine):
+            messagebox.showwarning(
+                APP_TITLE,
+                f"Traducir a un idioma distinto del ingles necesita una CLI de agente,\n"
+                f"y '{engine}' no esta en el PATH.\n\n"
+                f"Whisper por si solo unicamente traduce hacia ingles.")
+            return False
+        return True
 
     # ---------------- pipeline ----------------
     def _start(self, do_summary):
@@ -555,6 +681,10 @@ class TranscriberApp(ctk.CTk):
                 messagebox.showwarning(APP_TITLE, "Selecciona un archivo valido primero.")
                 return
 
+        out_lang = OUTPUT_LANGS[self.outlang_var.get()]
+        if not self._check_translation(out_lang):
+            return
+
         # Leer TODOS los valores de Tk aqui (hilo principal). El worker no debe
         # tocar variables/widgets de Tkinter directamente (no es thread-safe).
         cfg = {
@@ -562,8 +692,9 @@ class TranscriberApp(ctk.CTk):
             "url": self.input_entry.get().strip(),
             "source_path": self.source_path,
             "model": self.model_var.get(),
-            "device": DEVICES[self.device_var.get()],
+            "device": DEVICE_CHOICES[self.device_var.get()],
             "language": LANGUAGES[self.lang_var.get()],
+            "out_lang": out_lang,
             "engine": self.engine_var.get(),
             "detail": DETAILS[self.detail_var.get()],
             "do_summary": do_summary,
@@ -618,23 +749,32 @@ class TranscriberApp(ctk.CTk):
             self._stage(f"Cargando modelo {model}...")
             self._progress(None)
             used = self.transcriber.load(model, device, log_cb=self._log)
-            self._ui(lambda: self.device_badge.configure(
-                text=f"  ● {'GPU (CUDA)' if used == 'cuda' else 'CPU'}  ",
-                text_color=T.ACCENT if used == "cuda" else T.WARN))
+            self._ui(lambda: self.device_badge.set(
+                text=device_label(used), state="ok" if is_gpu(used) else "pend"))
 
             if self._cancelled():
                 return
 
             # 3) Transcribir (con streaming)
             language = cfg["language"]
-            self._stage("Transcribiendo...")
+            out_lang = cfg.get("out_lang")
+            # Whisper solo traduce hacia ingles; para ese destino sale gratis en
+            # la misma pasada y con los timestamps exactos.
+            native_translate = out_lang == "en"
+            if native_translate:
+                self._log("Traduciendo a ingles con el propio modelo (tarea 'translate').")
+            self._stage("Traduciendo a ingles..." if native_translate else "Transcribiendo...")
             self._progress(0.0)
             result = self.transcriber.transcribe(
                 audio_path, language=language,
                 segment_cb=lambda st, en, tx: self._stream_pending.append(tx + "\n"),
                 progress_cb=lambda f, s: self._progress(f, s),
                 cancel_check=self._cancelled,
+                translate=native_translate,
+                log_cb=self._log,
             )
+            if native_translate:
+                result["translated_to"] = "en"
             self.result = result
 
             # Render final: una linea por segmento con [mm:ss] clicable. Muchas lineas
@@ -650,6 +790,31 @@ class TranscriberApp(ctk.CTk):
             self._log(f"Transcripcion lista: {len(result['segments'])} segmentos, "
                       f"idioma={result.get('language')}")
             self._ui(lambda: self.tabs.set("Transcripcion"))
+
+            if self._cancelled():
+                return
+
+            # 3b) Traducir a un idioma que no sea ingles (Whisper no puede hacerlo:
+            #     su tarea 'translate' produce ingles y nada mas). Se traduce
+            #     segmento a segmento para que los timestamps sigan calzando.
+            if out_lang and out_lang != "en":
+                detected = (result.get("language") or "").lower()
+                if detected == out_lang:
+                    self._log(f"El audio ya esta en {translator.lang_name(out_lang)}; "
+                              f"no se traduce.")
+                else:
+                    self._stage(f"Traduciendo a {translator.lang_name(out_lang)}...")
+                    self._progress(0.0)
+                    self._ui(lambda: self.tabs.set("Registro"))
+                    result["segments"] = translator.translate_segments(
+                        result["segments"], out_lang, engine=cfg["engine"],
+                        progress_cb=lambda f, s: self._progress(f, s),
+                        log_cb=self._log, cancel_check=self._cancelled)
+                    result["text"] = " ".join(s["text"] for s in result["segments"]).strip()
+                    result["translated_to"] = out_lang
+                    segs = result["segments"]
+                    self._enqueue(_finalize_transcript)
+                    self._ui(lambda: self.tabs.set("Transcripcion"))
 
             if self._cancelled():
                 return
@@ -676,13 +841,20 @@ class TranscriberApp(ctk.CTk):
                 except Exception as e:
                     self._log(f"No se pudo guardar en historial: {e}")
 
-            self._stage("Completado.", T.ACCENT)
+            self._stage("Completado.", T.OK)
             self._progress(1.0, "Completado.")
         except Exception as e:
-            tb = traceback.format_exc()
-            self._log("ERROR:\n" + tb)
-            self._stage("Error.", T.DANGER)
-            self._ui(lambda: messagebox.showerror(APP_TITLE, f"Ocurrio un error:\n{e}"))
+            # Resumen y traduccion abortan lanzando RuntimeError("Cancelado."):
+            # eso es el usuario apretando Cancelar, no una falla que reportar.
+            if self._cancelled():
+                self._log("Cancelado por el usuario.")
+                self._stage("Cancelado.", T.PEND)
+                self._progress(0.0, "Cancelado.")
+            else:
+                tb = traceback.format_exc()
+                self._log("ERROR:\n" + tb)
+                self._stage("Error.", T.ERR)
+                self._ui(lambda: messagebox.showerror(APP_TITLE, f"Ocurrio un error:\n{e}"))
         finally:
             self._ui(self._set_busy, False)
 
@@ -691,7 +863,7 @@ class TranscriberApp(ctk.CTk):
 
     def _cancel(self):
         self.cancel_flag = True
-        self._stage("Cancelando...", T.WARN)
+        self._stage("Cancelando...", T.PEND)
 
     # ---------------- historial ----------------
     def _save_to_history(self, cfg, meta, result):
@@ -704,6 +876,7 @@ class TranscriberApp(ctk.CTk):
             "source": cfg.get("url") or cfg.get("source_path"),
             "model": cfg.get("model"),
             "language": result.get("language") or cfg.get("language"),
+            "translated_to": result.get("translated_to"),
             "engine": cfg.get("engine"),
             "detail": cfg.get("detail"),
         }
@@ -784,20 +957,22 @@ class TranscriberApp(ctk.CTk):
             self._set_text(self.txt_summary, "")
             self.tabs.set("Transcripcion")
         title = (m.get("title") or "")[:40]
-        self._stage(f"Cargado del historial: {title}", T.ACCENT)
+        self._stage(f"Cargado del historial: {title}", T.OK)
         self._progress(1.0, "Cargado del historial.")
 
     def _set_busy(self, busy):
         self.busy = busy
         state = "disabled" if busy else "normal"
         self.btn_transcribe.configure(state=state)
-        self.btn_full.configure(state=state)
+        self.btn_full.configure(state=state, text="Transcribiendo..." if busy
+                                else "Transcribir + Resumir")
         self.input_btn.configure(state=state)
         self.mode_seg.configure(state=state)
         if busy:
             self.btn_cancel.grid(row=1, column=0, columnspan=2, sticky="we", pady=(6, 0))
         else:
             self.btn_cancel.grid_forget()
+            self._sync_actions()
             if self._prog_mode == "indeterminate":
                 self._prog_mode = "determinate"
                 self.progress.stop()
@@ -903,14 +1078,14 @@ class TranscriberApp(ctk.CTk):
         secs = int(seconds or 0)
         ts = transcript_view._fmt_ts(secs)
         if not ref:
-            self._stage("No hay fuente asociada para saltar al momento.", T.WARN)
+            self._stage("No hay fuente asociada para saltar al momento.", T.PEND)
             return
         kind, target = ref
         if kind == "url":
             sep = "&" if "?" in target else "?"
             try:
                 webbrowser.open(f"{target}{sep}t={secs}")
-                self._stage(f"Abriendo el video en {ts}...", T.ACCENT)
+                self._stage(f"Abriendo el video en {ts}...", T.OK)
             except Exception as e:
                 messagebox.showerror(APP_TITLE, f"No se pudo abrir el navegador:\n{e}")
         elif kind == "video":
@@ -921,13 +1096,12 @@ class TranscriberApp(ctk.CTk):
         else:  # audio
             if target and os.path.exists(target):
                 try:
-                    if os.name == "nt":
-                        os.startfile(target)
-                    self._stage(f"Abriendo audio (momento {ts})...", T.ACCENT)
+                    open_path(target)
+                    self._stage(f"Abriendo audio (momento {ts})...", T.OK)
                 except Exception as e:
                     messagebox.showerror(APP_TITLE, f"No se pudo abrir el audio:\n{e}")
             else:
-                self._stage("Audio no disponible en su ruta.", T.WARN)
+                self._stage("Audio no disponible en su ruta.", T.PEND)
 
     def _show_video_moment(self, path, seconds):
         win = ctk.CTkToplevel(self)
@@ -940,7 +1114,7 @@ class TranscriberApp(ctk.CTk):
         img_label = ctk.CTkLabel(win, text="Cargando frame...", fg_color=T.MUTED,
                                  corner_radius=8, text_color=T.FG_MUTED)
         img_label.pack(padx=16, pady=(16, 8), fill="both", expand=True)
-        time_label = ctk.CTkLabel(win, text="", font=T.font(15, "bold"), text_color=T.ACCENT)
+        time_label = ctk.CTkLabel(win, text="", font=T.mono(15, "bold"), text_color=T.TEXT)
         time_label.pack(pady=(0, 2))
         txt_label = ctk.CTkLabel(win, text="", font=T.font(12), text_color=T.FG_MUTED,
                                  wraplength=700, justify="left")
@@ -978,13 +1152,12 @@ class TranscriberApp(ctk.CTk):
             state["sec"] = max(0, state["sec"] + d)
             refresh()
 
-        ctk.CTkButton(ctrl, text="◀ -5s", width=80, command=lambda: step(-5),
-                      fg_color=T.SURFACE_2, hover_color=T.MUTED).pack(side="left", padx=6)
-        ctk.CTkButton(ctrl, text="+5s ▶", width=80, command=lambda: step(5),
-                      fg_color=T.SURFACE_2, hover_color=T.MUTED).pack(side="left", padx=6)
-        ctk.CTkButton(ctrl, text="Abrir en reproductor", command=lambda: (
-            os.startfile(path) if os.name == "nt" else None),
-            fg_color=T.ACCENT, hover_color=T.ACCENT_HOV, text_color=T.ACCENT_FG).pack(side="left", padx=6)
+        ghost_button(ctrl, "◀ -5s", lambda: step(-5), height=32, width=80,
+                     font=T.font(12)).pack(side="left", padx=6)
+        ghost_button(ctrl, "+5s ▶", lambda: step(5), height=32, width=80,
+                     font=T.font(12)).pack(side="left", padx=6)
+        primary_button(ctrl, "Abrir en reproductor", lambda: open_path(path),
+                       height=32, width=170, font=T.font(12)).pack(side="left", padx=6)
 
         refresh()
         win.after(60, win.lift)
@@ -1014,7 +1187,7 @@ class TranscriberApp(ctk.CTk):
             elif kind == "pdf":
                 exporters.save_pdf(path, self.summary_md, self.meta)
 
-            self._stage(f"Guardado: {os.path.basename(path)}", T.ACCENT)
+            self._stage(f"Guardado: {os.path.basename(path)}", T.OK)
         except Exception as e:
             messagebox.showerror(APP_TITLE, f"No se pudo guardar:\n{e}")
 
@@ -1039,16 +1212,10 @@ class TranscriberApp(ctk.CTk):
             return self._warn_empty("contenido")
         self.clipboard_clear()
         self.clipboard_append(text)
-        self._stage("Copiado al portapapeles.", T.ACCENT)
+        self._stage("Copiado al portapapeles.", T.OK)
 
     def _open_out_dir(self):
-        path = self.out_dir
-        if os.name == "nt":
-            os.startfile(path)
-        elif sys.platform == "darwin":
-            import subprocess; subprocess.Popen(["open", path])
-        else:
-            import subprocess; subprocess.Popen(["xdg-open", path])
+        open_path(self.out_dir)
 
     # ---------------- misc ----------------
     def _autopaste_url(self):

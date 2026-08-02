@@ -27,11 +27,16 @@ def render_transcript(ctk_textbox, segments, on_ts_click):
 
     ctk_textbox.configure(state="normal")
     tw.delete("1.0", "end")
-    tw.tag_configure("ts", foreground=T.ACCENT, font=(fam, 11, "bold"))
-    tw.tag_configure("body", font=(fam, 12), foreground=T.FG)
+    # El timestamp es un dato: mono y gris. Es clicable, asi que se subraya.
+    tw.tag_configure("ts", foreground=T.TEXT_MUTED, font=(T._pick_mono_family(), 11),
+                     underline=True)
+    tw.tag_configure("body", font=(fam, 12), foreground=T.TEXT)
 
     for seg in segments:
-        tw.insert("end", f"[{_fmt_ts(seg.get('start', 0))}]  ", ("ts",))
+        # El subrayado va solo sobre el [mm:ss]; los espacios de separacion van
+        # fuera del tag para que no quede una raya arrastrandose hasta el texto.
+        tw.insert("end", f"[{_fmt_ts(seg.get('start', 0))}]", ("ts",))
+        tw.insert("end", "  ", ("body",))
         tw.insert("end", (seg.get("text") or "").strip() + "\n", ("body",))
 
     def _on_click(event):
@@ -65,8 +70,9 @@ class SearchController:
         self.tw = ctk_textbox._textbox
         self.matches = []
         self.idx = -1
-        self.tw.tag_configure("search", background="#3A4D2E", foreground=T.FG)
-        self.tw.tag_configure("search_cur", background=T.ACCENT, foreground=T.ACCENT_FG)
+        # Resaltar una coincidencia SI informa, por eso lleva color.
+        self.tw.tag_configure("search", background=T.HL_BG, foreground=T.TEXT)
+        self.tw.tag_configure("search_cur", background=T.HL_CUR_BG, foreground=T.TEXT)
 
     def clear(self):
         self.tw.tag_remove("search", "1.0", "end")

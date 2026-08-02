@@ -28,14 +28,15 @@ def render_markdown(ctk_textbox, md):
     tw.delete("1.0", "end")
 
     # Definir tags (idempotente).
-    tw.tag_configure("h1", font=(fam, 19, "bold"), foreground=T.ACCENT, spacing1=14, spacing3=8)
-    tw.tag_configure("h2", font=(fam, 15, "bold"), foreground=T.FG, spacing1=16, spacing3=6)
-    tw.tag_configure("h3", font=(fam, 13, "bold"), foreground=T.FG, spacing1=10, spacing3=4)
-    tw.tag_configure("body", font=(fam, 12), foreground=T.FG, spacing3=3, lmargin1=4, lmargin2=4)
-    tw.tag_configure("bullet", font=(fam, 12), foreground=T.FG, spacing3=3, lmargin1=20, lmargin2=36)
-    tw.tag_configure("num", font=(fam, 12), foreground=T.FG, spacing3=3, lmargin1=20, lmargin2=38)
-    tw.tag_configure("bold", font=(fam, 12, "bold"), foreground=T.FG)
-    tw.tag_configure("accent", foreground=T.ACCENT)
+    # Jerarquia por tamano y peso, no por color: el color queda libre para estado.
+    tw.tag_configure("h1", font=(fam, 20, "bold"), foreground=T.TEXT, spacing1=16, spacing3=8)
+    tw.tag_configure("h2", font=(fam, 15, "bold"), foreground=T.TEXT, spacing1=16, spacing3=6)
+    tw.tag_configure("h3", font=(fam, 13, "bold"), foreground=T.TEXT, spacing1=10, spacing3=4)
+    tw.tag_configure("body", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=4, lmargin2=4)
+    tw.tag_configure("bullet", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=36)
+    tw.tag_configure("num", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=38)
+    tw.tag_configure("bold", font=(fam, 12, "bold"), foreground=T.TEXT)
+    tw.tag_configure("accent", foreground=T.TEXT_FAINT)
     tw.tag_raise("bold")  # la negrita gana sobre el font del parrafo
 
     def put(text, ptag, prefix="", prefix_tag=None):
