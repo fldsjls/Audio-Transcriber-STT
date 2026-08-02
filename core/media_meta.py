@@ -1,7 +1,7 @@
 """
 Metadata y caratula de archivos LOCALES (audio/video), sin binarios externos.
 
-- Duracion y frame de video con PyAV (ya es dependencia de faster-whisper).
+- Duracion y frame de video con PyAV.
 - Caratula embebida con mutagen (MP3 APIC, MP4/M4A 'covr', FLAC pictures, OGG picture).
 - Si un video no tiene caratula embebida, se toma un frame representativo con PyAV.
 

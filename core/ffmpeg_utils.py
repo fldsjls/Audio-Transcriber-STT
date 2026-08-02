@@ -1,8 +1,8 @@
 """
 Localizacion (opcional) de ffmpeg y extraccion de audio.
 
-El flujo principal de transcripcion NO necesita ffmpeg: faster-whisper usa 'av'
-(PyAV, con ffmpeg embebido) para decodificar audio y video. ffmpeg solo se usa
+El flujo principal de transcripcion NO necesita ffmpeg: se usa 'av' (PyAV, con
+ffmpeg embebido) para decodificar audio y video. ffmpeg solo se usa
 para funciones opcionales: guardar/extraer audio a WAV y como 'ffmpeg_location'
 de yt-dlp cuando se quiere postprocesar.
 

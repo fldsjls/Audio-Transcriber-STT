@@ -4,8 +4,8 @@ Descarga y extraccion de metadata via yt-dlp (YouTube y +1000 sitios).
 - fetch_info(url): metadata para el preview (titulo, autor, descripcion, thumbnail,
   duracion, plataforma) sin descargar.
 - download_audio(url, out_dir, progress_cb): descarga el mejor audio disponible y
-  devuelve la ruta del archivo. faster-whisper luego lo decodifica directo (sin
-  necesitar ffmpeg externo).
+  devuelve la ruta del archivo. Se decodifica despues con PyAV (sin necesitar
+  ffmpeg externo).
 
 Patron reutilizado de Youtube-Video-MP3-Downlaoder/youtube_downloader.py
 (fetch_info, load_thumbnail, progress_hook).
@@ -84,7 +84,7 @@ def download_audio(url, out_dir, progress_cb=None):
 
     progress_cb(fraction: float|None, status: str) se llama durante la descarga.
     No se aplica postprocesado ffmpeg: se guarda el contenedor de audio nativo
-    (m4a/webm/opus...) que faster-whisper decodifica directamente.
+    (m4a/webm/opus...) que PyAV decodifica directamente.
     """
     os.makedirs(out_dir, exist_ok=True)
     captured = {"path": None}
