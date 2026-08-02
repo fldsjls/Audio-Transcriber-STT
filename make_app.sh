@@ -50,6 +50,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 $ICON_KEY
     <key>NSHighResolutionCapable</key>     <true/>
     <key>LSMinimumSystemVersion</key>      <string>13.0</string>
+    <!-- El ejecutable del bundle es un script, no un Mach-O, asi que macOS no
+         puede deducir la arquitectura y ofrece "Abrir con Rosetta" en Obtener
+         Informacion. Estas dos claves dejan claro que corre nativo en arm64.
+         El proceso real ya era arm64 (proc_translated = 0); esto saca la
+         casilla enganosa. -->
+    <key>LSRequiresNativeExecution</key>   <true/>
+    <key>LSArchitecturePriority</key>
+    <array>
+        <string>arm64</string>
+    </array>
 </dict>
 </plist>
 PLIST

@@ -88,6 +88,7 @@ class TranscriberApp(ctk.CTk):
         self.geometry("1240x780")
         self.minsize(1060, 660)
         self.configure(fg_color=T.BG)
+        self._set_window_icon()
 
         # Estado
         self.mode = "URL"
@@ -122,6 +123,26 @@ class TranscriberApp(ctk.CTk):
         self.after(50, self._drain_ui)
         self.after(200, self._autopaste_url)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _set_window_icon(self):
+        """
+        Icono de la ventana desde assets/icon.png, si existe.
+
+        Es best-effort a proposito: sin icono la app funciona igual, y no vale
+        la pena que un PNG faltante o un Tk sin soporte impida arrancar.
+        """
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "assets", "icon.png")
+        if not os.path.isfile(path):
+            return
+        try:
+            from PIL import Image, ImageTk
+            img = Image.open(path).convert("RGBA")
+            img.thumbnail((512, 512))
+            self._icon_img = ImageTk.PhotoImage(img)   # hay que retener la ref
+            self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
 
     # ---------------- construccion de UI ----------------
     def _build(self):
