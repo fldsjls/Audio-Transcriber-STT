@@ -7,3 +7,4 @@ history/
 
 # lanzador generado por make_app.sh
 Audio Transcriber.app/
+.DS_Store
