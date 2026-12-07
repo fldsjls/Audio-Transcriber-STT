@@ -24,6 +24,9 @@ import subprocess
 import tempfile
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_HAN = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ffff"
+_HAN_CHAR = re.compile(f"[{_HAN}]")
+_MIXED_WORD = re.compile(rf"[{_HAN}]|[^\s{_HAN}]+")
 
 ENGINES = ["claude", "codex", "opencode"]
 
@@ -250,6 +253,20 @@ def _fmt_ts(seconds):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def _chunk_parts(text, max_words):
+    if not _HAN_CHAR.search(text):
+        yield text, len(text.split())
+        return
+    units = list(_MIXED_WORD.finditer(text))
+    if len(units) <= max_words:
+        yield text, len(units)
+        return
+    for index in range(0, len(units), max_words):
+        start = units[index].start()
+        end = units[min(index + max_words, len(units)) - 1].end()
+        yield text[start:end], min(max_words, len(units) - index)
+
+
 def chunk_segments(segments, max_words=2200):
     """
     Agrupa segmentos en bloques de ~max_words palabras.
@@ -257,16 +274,17 @@ def chunk_segments(segments, max_words=2200):
     """
     if not segments:
         return []
+    max_words = max(1, int(max_words))
     chunks = []
     cur_words, cur_text, cur_start, cur_end = 0, [], segments[0]["start"], segments[0]["end"]
     for seg in segments:
-        w = len(seg["text"].split())
-        if cur_words and cur_words + w > max_words:
-            chunks.append({"start": cur_start, "end": cur_end, "text": " ".join(cur_text).strip()})
-            cur_words, cur_text, cur_start = 0, [], seg["start"]
-        cur_text.append(seg["text"])
-        cur_words += w
-        cur_end = seg["end"]
+        for text, weight in _chunk_parts(seg["text"], max_words):
+            if cur_words and cur_words + weight > max_words:
+                chunks.append({"start": cur_start, "end": cur_end, "text": " ".join(cur_text).strip()})
+                cur_words, cur_text, cur_start = 0, [], seg["start"]
+            cur_text.append(text)
+            cur_words += weight
+            cur_end = seg["end"]
     if cur_text:
         chunks.append({"start": cur_start, "end": cur_end, "text": " ".join(cur_text).strip()})
     return chunks
@@ -289,11 +307,11 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
     Lanza RuntimeError con detalle si falla.
     """
     if cancel_check and cancel_check():
-        raise RuntimeError("Cancelado.")
+        raise RuntimeError("已取消。")
 
     exe = _resolve(engine)
     if not exe:
-        raise RuntimeError(f"No se encontro la CLI '{engine}' en el PATH.")
+        raise RuntimeError(f"在 PATH 中找不到 {engine} CLI。")
 
     cwd = cwd or tempfile.gettempdir()
     creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
@@ -306,7 +324,7 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
                 timeout=timeout, cwd=cwd, creationflags=creationflags,
             )
             if proc.returncode != 0:
-                raise RuntimeError(proc.stderr.strip() or "claude fallo.")
+                raise RuntimeError(proc.stderr.strip() or "Claude 执行失败。")
             return _clean_output(proc.stdout)
 
         elif engine == "codex":
@@ -329,7 +347,7 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
                     # Fallback: parsear stdout (quitar preambulos/tokens)
                     result = _clean_output(proc.stdout)
                 if proc.returncode != 0 and not result:
-                    raise RuntimeError(proc.stderr.strip() or "codex fallo.")
+                    raise RuntimeError(proc.stderr.strip() or "Codex 执行失败。")
                 return result
             finally:
                 try:
@@ -344,16 +362,16 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
                 timeout=timeout, cwd=cwd, creationflags=creationflags,
             )
             if proc.returncode != 0:
-                raise RuntimeError(proc.stderr.strip() or "opencode fallo.")
+                raise RuntimeError(proc.stderr.strip() or "OpenCode 执行失败。")
             return _clean_output(proc.stdout)
 
         else:
-            raise RuntimeError(f"Motor desconocido: {engine}")
+            raise RuntimeError(f"未知的摘要引擎：{engine}")
 
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"'{engine}' excedio el tiempo limite ({timeout}s).")
+        raise RuntimeError(f"{engine} 执行超时（{timeout} 秒）。")
     except FileNotFoundError:
-        raise RuntimeError(f"No se encontro la CLI '{engine}' en el PATH.")
+        raise RuntimeError(f"在 PATH 中找不到 {engine} CLI。")
 
 
 def summarize(
@@ -398,31 +416,31 @@ def summarize(
 
     # Caso simple: un solo bloque -> resumen directo estructurado.
     if len(chunks) == 1:
-        prog(0.1, f"Resumiendo ({detail}) con {engine}...")
+        prog(0.1, f"正在使用 {engine} 生成摘要…")
         md = run_cli(engine, single_prompt.format(texto=chunks[0]["text"], filler=_FILLER,
                                                   fidelidad=_FIDELIDAD),
                      timeout=timeout, cancel_check=cancel_check)
-        prog(1.0, "Resumen completado.")
+        prog(1.0, "摘要已完成。")
         return md.strip()
 
     # MAP: apuntes por bloque.
     partials = []
     n = len(chunks)
-    log(f"Dividido en {n} bloques (nivel: {detail}). Procesando con '{engine}'...")
+    log(f"已将素材分成 {n} 段，正在使用 {engine} 处理…")
     for i, ch in enumerate(chunks):
         if cancel_check and cancel_check():
-            raise RuntimeError("Cancelado.")
+            raise RuntimeError("已取消。")
         rango = f"{_fmt_ts(ch['start'])}-{_fmt_ts(ch['end'])}"
-        prog(i / (n + 1), f"Bloque {i+1}/{n} ({rango})...")
-        log(f"  Bloque {i+1}/{n} [{rango}]")
+        prog(i / (n + 1), f"正在处理第 {i+1}/{n} 段（{rango}）…")
+        log(f"  第 {i+1}/{n} 段 [{rango}]")
         part = run_cli(engine, map_prompt.format(rango=rango, texto=ch["text"], filler=_FILLER,
                                                  fidelidad=_FIDELIDAD),
                        timeout=timeout, cancel_check=cancel_check)
         partials.append(f"### Bloque {i+1} [{rango}]\n{part.strip()}")
 
     # REDUCE: ensamblar el documento final.
-    prog(n / (n + 1), "Ensamblando documento final...")
-    log("Ensamblando en documento final...")
+    prog(n / (n + 1), "正在整理摘要文档…")
+    log("正在整理摘要文档…")
     ejemplo_rango = f"{_fmt_ts(chunks[0]['start'])}-{_fmt_ts(chunks[0]['end'])}"
     final = run_cli(
         engine,
@@ -430,5 +448,5 @@ def summarize(
                              fidelidad=_FIDELIDAD),
         timeout=timeout, cancel_check=cancel_check,
     )
-    prog(1.0, "Resumen completado.")
+    prog(1.0, "摘要已完成。")
     return final.strip()

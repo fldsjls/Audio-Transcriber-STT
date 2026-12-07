@@ -1,0 +1,3 @@
+# Optional local Chinese OCR for the course workspace.
+rapidocr==3.10.0
+onnxruntime

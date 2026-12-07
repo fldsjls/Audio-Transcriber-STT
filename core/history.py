@@ -84,7 +84,7 @@ def save_job(meta, segments, text, summary_md=None, cover=None):
     entries = _read_index()
     entries.insert(0, {
         "id": job_id,
-        "title": entry_meta.get("title") or "Sin titulo",
+        "title": entry_meta.get("title") or "未命名",
         "kind": entry_meta.get("kind") or entry_meta.get("platform") or "",
         "platform": entry_meta.get("platform") or "",
         "duration": entry_meta.get("duration") or 0,
@@ -99,6 +99,11 @@ def save_job(meta, segments, text, summary_md=None, cover=None):
 def list_jobs():
     """Entradas del index (recientes primero)."""
     return _read_index()
+
+
+def display_title(title):
+    """Render the default title used by older history entries."""
+    return "未命名" if not title or title == "Sin titulo" else title
 
 
 def load_job(job_id):
@@ -149,7 +154,7 @@ def delete_job(job_id):
 
 
 def human_date(iso):
-    """ISO -> 'hoy HH:MM' / 'ayer HH:MM' / 'DD mmm'."""
+    """Format a stored timestamp for the history panel."""
     try:
         dt = datetime.fromisoformat(iso)
     except (ValueError, TypeError):
@@ -157,8 +162,7 @@ def human_date(iso):
     today = date.today()
     delta = (today - dt.date()).days
     if delta == 0:
-        return "hoy " + dt.strftime("%H:%M")
+        return "今天 " + dt.strftime("%H:%M")
     if delta == 1:
-        return "ayer " + dt.strftime("%H:%M")
-    meses = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
-    return f"{dt.day} {meses[dt.month - 1]}"
+        return "昨天 " + dt.strftime("%H:%M")
+    return f"{dt.month}月{dt.day}日"

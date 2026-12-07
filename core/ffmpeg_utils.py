@@ -62,7 +62,7 @@ def extract_audio_wav(input_path, output_path, sample_rate=16000, mono=True):
     """
     ffmpeg = get_ffmpeg_path()
     if not ffmpeg:
-        raise RuntimeError("ffmpeg no disponible para extraer audio.")
+        raise RuntimeError("提取音频需要 FFmpeg，请先安装 FFmpeg。")
 
     cmd = [
         ffmpeg, "-y",
@@ -78,5 +78,5 @@ def extract_audio_wav(input_path, output_path, sample_rate=16000, mono=True):
         cmd, capture_output=True, text=True, creationflags=creationflags
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg fallo al extraer audio:\n{proc.stderr[-800:]}")
+        raise RuntimeError(f"FFmpeg 提取音频失败。\n{proc.stderr[-800:]}")
     return output_path

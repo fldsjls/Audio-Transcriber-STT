@@ -13,8 +13,13 @@ import re
 
 from .summarizer import run_cli, _fmt_ts
 
-# Nombre legible para el prompt (el codigo ISO solo no siempre se interpreta bien).
 LANG_NAMES = {
+    "es": "西班牙语", "en": "英语", "pt": "葡萄牙语", "fr": "法语",
+    "de": "德语", "it": "意大利语", "ja": "日语", "zh": "中文",
+    "ru": "俄语", "ca": "加泰罗尼亚语",
+}
+
+_PROMPT_LANG_NAMES = {
     "es": "espanol", "en": "ingles", "pt": "portugues", "fr": "frances",
     "de": "aleman", "it": "italiano", "ja": "japones", "zh": "chino",
     "ru": "ruso", "ca": "catalan",
@@ -112,19 +117,18 @@ def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
     total = len(lotes)
     fallidas = 0
 
-    log(f"Traduciendo {len(segments)} segmentos a {idioma} con '{engine}' "
-        f"({total} lotes)...")
+    log(f"正在使用 {engine} 将 {len(segments)} 段字幕翻译为{idioma}，共 {total} 批…")
 
     for b, batch in enumerate(lotes):
         if cancel_check and cancel_check():
-            raise RuntimeError("Cancelado.")
+            raise RuntimeError("已取消。")
         rango = f"{_fmt_ts(batch[0][1].get('start', 0))}-{_fmt_ts(batch[-1][1].get('end', 0))}"
-        prog(b / total, f"Traduciendo a {idioma}... lote {b + 1}/{total} ({rango})")
+        prog(b / total, f"正在翻译为{idioma}… 第 {b + 1}/{total} 批（{rango}）")
 
         # Se numera con el indice global +1 para poder mapear de vuelta directo.
         lineas = "\n".join(f"{i + 1}|{(s.get('text') or '').strip()}" for i, s in batch)
         expected = {i + 1 for i, _ in batch}
-        prompt = _PROMPT.format(idioma=idioma, n=len(batch), lineas=lineas)
+        prompt = _PROMPT.format(idioma=_PROMPT_LANG_NAMES.get(target_lang, target_lang), n=len(batch), lineas=lineas)
 
         try:
             got = _parse(run_cli(engine, prompt, timeout=timeout,
@@ -132,7 +136,7 @@ def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
         except RuntimeError:
             raise
         except Exception as e:
-            log(f"  Lote {b + 1}/{total}: fallo ({e}). Se conserva el original.")
+            log(f"  第 {b + 1}/{total} 批翻译失败（{e}），已保留原文。")
             fallidas += len(batch)
             continue
 
@@ -145,14 +149,13 @@ def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
                 faltan += 1
         if faltan:
             fallidas += faltan
-            log(f"  Lote {b + 1}/{total}: {faltan}/{len(batch)} lineas sin traducir "
-                f"(se conserva el original).")
+            log(f"  第 {b + 1}/{total} 批有 {faltan}/{len(batch)} 段保留原文。")
 
     if fallidas:
-        log(f"Traduccion terminada con {fallidas} segmento(s) sin traducir.")
+        log(f"翻译已结束，{fallidas} 段字幕保留原文。")
     else:
-        log(f"Traduccion a {idioma} completada.")
-    prog(1.0, f"Traduccion a {idioma} completada.")
+        log(f"{idioma}翻译完成。")
+    prog(1.0, f"{idioma}翻译完成。")
     return out
 
 
@@ -160,7 +163,7 @@ def translate_markdown(md, target_lang, engine="claude", cancel_check=None, time
     """Traduce un documento Markdown conservando su estructura y los [mm:ss]."""
     if not (md or "").strip():
         return md
-    idioma = lang_name(target_lang)
+    idioma = _PROMPT_LANG_NAMES.get(target_lang, target_lang)
     partes = _split_md(md)
     return "\n\n".join(
         run_cli(engine, _MD_PROMPT.format(idioma=idioma, texto=p),

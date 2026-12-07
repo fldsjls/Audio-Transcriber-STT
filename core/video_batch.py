@@ -156,7 +156,7 @@ def format_notes(clips):
             detalle = ", ".join(
                 f"{c['id']} ({c['width']}x{c['height']})" for c in items)
             notas.append({"session": s, "clips": [c["id"] for c in items],
-                          "aviso": f"formatos distintos en la misma sesion: {detalle}"})
+                          "aviso": f"同一拍摄时段包含不同的视频格式：{detalle}"})
     return notas
 
 
@@ -231,7 +231,7 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
     clips, fallidos = [], []
     for n, e in enumerate(entries, 1):
         if cancel_check and cancel_check():
-            raise RuntimeError("Cancelado.")
+            raise RuntimeError("已取消。")
         name = os.path.basename(e["path"])
         log(f"[{n}/{len(entries)}] {name}")
         try:
@@ -262,7 +262,7 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
                 "text": (e["result"].get("text") or "")[:600],
             })
         except Exception as ex:
-            log(f"    FALLO: {ex}")
+            log(f"    失败：{ex}")
             fallidos.append({"file": name, "error": str(ex)})
 
     # Los clips quedan en orden CRONOLOGICO, no en el orden en que se
@@ -273,10 +273,9 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
     retakes = find_retakes(clips) if clips else []
     notas = format_notes(clips) if clips else []
     sesiones = sorted({c["session"] for c in clips}) if clips else []
-    log(f"{len(clips)} clip(s) en {len(sesiones)} sesion(es); "
-        f"{len(retakes)} grupo(s) de retomas.")
+    log(f"{len(clips)} 段素材已分为 {len(sesiones)} 个拍摄时段，识别出 {len(retakes)} 组重拍。")
     for n in notas:
-        log(f"  Aviso sesion {n['session']}: {n['aviso']}")
+        log(f"  拍摄时段 {n['session']}：{n['aviso']}")
 
     index = {
         "title": title,
@@ -296,7 +295,7 @@ def build_batch(entries, out_dir, title="lote", log_cb=None, cancel_check=None):
         json.dump(index, f, ensure_ascii=False, indent=1)
     with open(os.path.join(root, "README.md"), "w", encoding="utf-8") as f:
         f.write(_readme(index))
-    log(f"Lote listo: {root}")
+    log(f"批次已生成：{root}")
     return root
 
 

@@ -14,9 +14,12 @@ from . import theme as T
 
 # El verde se reserva para "esta etapa termino bien". Si cada linea de avance se
 # pintara de verde, el color dejaria de informar y volveria a ser decoracion.
-_ERR_RE = re.compile(r"^\s*(error|traceback|excep)", re.I)
-_WARN_RE = re.compile(r"^\s*(aviso|no se pudo|warning|cancelad)", re.I)
-_OK_RE = re.compile(r"(completad[ao]|transcripcion lista|guardado en|modelo listo)", re.I)
+_ERR_RE = re.compile(r"^\s*(error|traceback|excep|错误|异常)|失败", re.I)
+_WARN_RE = re.compile(r"^\s*(aviso|no se pudo|warning|cancelad|警告|提示|正在取消|已取消|无法)", re.I)
+_OK_RE = re.compile(
+    r"completad[ao]|transcripcion lista|guardado en|modelo listo|已完成|转录完成|摘要完成|已保存|模型就绪",
+    re.I,
+)
 
 
 def _level(line):
@@ -37,7 +40,7 @@ class TerminalPanel(ctk.CTkFrame):
     copiar sigan operando sobre el mismo widget que las demas pestanas.
     """
 
-    def __init__(self, master, title="registro", on_clear=None):
+    def __init__(self, master, title="运行日志", on_clear=None):
         super().__init__(master, fg_color=T.TERM_BG, corner_radius=T.RADIUS_LG)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -56,7 +59,7 @@ class TerminalPanel(ctk.CTkFrame):
                      anchor="w").grid(row=0, column=3, sticky="w", padx=(12, 0))
 
         self._clear_btn = ctk.CTkButton(
-            bar, text="Limpiar", width=64, height=20, font=T.font(11),
+            bar, text="清空", width=64, height=20, font=T.font(11),
             corner_radius=5, fg_color="transparent", border_width=1,
             border_color=T.TERM_LINE, text_color=T.TERM_MUTED,
             hover_color=T.TERM_LINE, command=on_clear or self.clear)
@@ -109,7 +112,7 @@ class TerminalPanel(ctk.CTkFrame):
     # ---------------- interno ----------------
     def _show_placeholder(self):
         self.textbox.configure(state="normal")
-        self.textbox._textbox.insert("1.0", "Sin actividad todavia.", ("info",))
+        self.textbox._textbox.insert("1.0", "暂无运行日志", ("info",))
         self.textbox.configure(state="disabled")
 
     def _clear_placeholder(self):

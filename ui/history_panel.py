@@ -2,11 +2,10 @@
 HistoryPanel: barra lateral con la lista de trabajos guardados. Cada fila muestra
 mini-caratula (o tile de tipo), titulo, fecha y badge; click reabre, boton borrar elimina.
 """
-import os
-
 import customtkinter as ctk
 
 from . import theme as T
+from .widgets import source_label
 from core import history
 
 
@@ -24,7 +23,7 @@ class HistoryPanel(ctk.CTkFrame):
         head = ctk.CTkFrame(self, fg_color="transparent")
         head.grid(row=0, column=0, sticky="we", padx=T.PAD, pady=(T.PAD, 8))
         head.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(head, text="HISTORIAL", font=T.font(11, "bold"),
+        ctk.CTkLabel(head, text="历史记录", font=T.font(11, "bold"),
                      text_color=T.TEXT_MUTED).grid(row=0, column=0, sticky="w")
         self._count = ctk.CTkLabel(head, text="", font=T.mono(11), text_color=T.TEXT_FAINT)
         self._count.grid(row=0, column=1, sticky="e")
@@ -36,7 +35,7 @@ class HistoryPanel(ctk.CTkFrame):
         self._list.grid_columnconfigure(0, weight=1)
 
         self._empty = ctk.CTkLabel(
-            self._list, text="Aun no hay transcripciones guardadas.",
+            self._list, text="暂无转录记录",
             font=T.font(12), text_color=T.TEXT_FAINT, wraplength=190, justify="center")
 
     def refresh(self):
@@ -49,7 +48,7 @@ class HistoryPanel(ctk.CTkFrame):
         self._count.configure(text=str(len(jobs)) if jobs else "")
         if not jobs:
             self._empty = ctk.CTkLabel(
-                self._list, text="Aun no hay\ntranscripciones guardadas.",
+                self._list, text="暂无转录记录",
                 font=T.font(12), text_color=T.TEXT_FAINT, wraplength=190, justify="center")
             self._empty.grid(row=0, column=0, sticky="we", padx=8, pady=22)
             return
@@ -67,23 +66,23 @@ class HistoryPanel(ctk.CTkFrame):
         thumb = self._thumb_widget(row, job)
         thumb.grid(row=0, column=0, rowspan=2, padx=(10, 10), pady=11, sticky="nw")
 
-        title = job.get("title") or "Sin titulo"
+        title = history.display_title(job.get("title"))
         lbl_t = ctk.CTkLabel(row, text=title, font=T.font(12, "bold"), text_color=T.TEXT,
                              anchor="w", justify="left", wraplength=140)
         lbl_t.grid(row=0, column=1, sticky="w", pady=(11, 0), padx=(0, 4))
 
         # Los metadatos van en mono: alinean entre filas y se leen como datos.
         sub = history.human_date(job.get("created_at"))
-        plat = job.get("platform") or job.get("kind") or ""
+        plat = source_label(job.get("platform") or job.get("kind"))
         if plat:
-            sub = f"{sub} · {plat}"
+            sub = f"{sub} · {plat}" if sub else plat
         lbl_s = ctk.CTkLabel(row, text=sub, font=T.mono(10), text_color=T.TEXT_MUTED,
                              anchor="w", justify="left")
         lbl_s.grid(row=1, column=1, sticky="w", pady=(1, 11), padx=(0, 4))
 
         # Etiqueta: verde suave cuando hay resumen, nada cuando no (no decora)
         if job.get("has_summary"):
-            ctk.CTkLabel(row, text=" resumen ", font=T.font(10),
+            ctk.CTkLabel(row, text=" 摘要 ", font=T.font(10),
                          fg_color=T.TAG_OK_BG, text_color=T.TAG_OK_FG,
                          corner_radius=T.RADIUS_PILL).grid(
                 row=1, column=2, sticky="e", padx=(0, 8), pady=(1, 11))
@@ -123,8 +122,13 @@ class HistoryPanel(ctk.CTkFrame):
             except Exception:
                 pass
         kind = (job.get("kind") or job.get("platform") or "").lower()
-        tag = "VID" if kind.startswith("v") else ("URL" if "http" in kind or kind in (
-            "youtube", "url") else "AUD")
+        label = source_label(kind)
+        if label in ("音频", "视频", "链接"):
+            tag = label
+        elif job.get("platform") or "http" in kind or kind == "youtube":
+            tag = "链接"
+        else:
+            tag = "音频"
         return ctk.CTkLabel(parent, text=tag, width=56, height=32, fg_color=T.BG_SUBTLE,
                             corner_radius=T.RADIUS_BTN, text_color=T.TEXT_MUTED,
                             font=T.mono(10, "bold"))

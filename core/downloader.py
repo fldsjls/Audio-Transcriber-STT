@@ -50,8 +50,8 @@ def fetch_info(url):
         info = info["entries"][0]
 
     return {
-        "title": info.get("title") or "Sin titulo",
-        "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "Desconocido",
+        "title": info.get("title") or "未命名",
+        "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "未知作者",
         "description": info.get("description") or "",
         "thumbnail": info.get("thumbnail"),
         "duration": info.get("duration") or 0,
@@ -98,11 +98,12 @@ def download_audio(url, out_dir, progress_cb=None):
             speed = _clean(d.get("_speed_str"))
             eta = _clean(d.get("_eta_str"))
             if progress_cb:
-                progress_cb(frac, f"Descargando audio... {speed}  ETA {eta}".strip())
+                progress = " ".join(part for part in (speed, f"预计剩余 {eta}" if eta else "") if part)
+                progress_cb(frac, f"正在下载音频… {progress}".rstrip())
         elif status == "finished":
             captured["path"] = d.get("filename")
             if progress_cb:
-                progress_cb(1.0, "Descarga completa, procesando...")
+                progress_cb(1.0, "音频下载完成，正在处理…")
 
     ydl_opts = {
         "format": "bestaudio/best",
@@ -128,5 +129,5 @@ def download_audio(url, out_dir, progress_cb=None):
         except Exception:
             path = None
     if not path or not os.path.exists(path):
-        raise RuntimeError("No se pudo localizar el archivo de audio descargado.")
+        raise RuntimeError("找不到已下载的音频文件。")
     return path

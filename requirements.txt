@@ -1,5 +1,6 @@
 # --- Interfaz ---
 customtkinter>=5.2.2
+PyYAML>=6.0
 
 # --- STT (transcripcion): el motor depende de la plataforma ---
 # Windows / Linux -> faster-whisper (CTranslate2). GPU via CUDA.
@@ -11,7 +12,8 @@ pywhispercpp>=1.5.0; platform_system == "Darwin"
 # --- Decodificacion de audio/video sin ffmpeg externo ---
 # PyAV llega de regalo con faster-whisper, pero en macOS hace falta pedirlo
 # explicitamente; ademas core/media_meta.py y core/audio_pcm.py lo usan directo.
-av>=11.0.0
+av>=11.0.0,<19; platform_system != "Darwin"
+av>=11.0.0; platform_system == "Darwin"
 numpy>=1.24
 
 # --- Descarga de fuentes (YouTube y +1000 sitios) + preview ---

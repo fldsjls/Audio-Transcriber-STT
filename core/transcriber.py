@@ -118,8 +118,7 @@ class Transcriber:
         if not model_name:
             model_name = DEFAULT_MODEL
         if model_name not in AVAILABLE_MODELS and log_cb:
-            log_cb(f"Aviso: '{model_name}' no esta en la lista de {BACKEND_NAME}; "
-                   f"se intentara igualmente.")
+            log_cb(f"提示：{model_name} 不在 {BACKEND_NAME} 的预设模型列表中，将尝试加载。")
         return self._backend.load(model_name, device, log_cb=log_cb,
                                   word_timestamps=word_timestamps)
 

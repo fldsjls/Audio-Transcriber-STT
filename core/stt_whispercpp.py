@@ -140,7 +140,7 @@ def _ensure_vad_model(log):
     try:
         import requests
         os.makedirs(_MODELS_DIR, exist_ok=True)
-        log(f"Descargando modelo VAD ({_VAD_FILE})...")
+        log(f"正在下载语音活动检测模型（{_VAD_FILE}）…")
         tmp = path + ".part"
         with requests.get(_VAD_URL, stream=True, timeout=60) as r:
             r.raise_for_status()
@@ -150,7 +150,7 @@ def _ensure_vad_model(log):
         os.replace(tmp, path)
         return path
     except Exception as e:
-        log(f"No se pudo obtener el modelo VAD ({e}). Se continua sin VAD.")
+        log(f"无法下载语音活动检测模型（{e}），将继续转录。")
         return None
 
 
@@ -184,7 +184,7 @@ class Backend:
 
         resolved = _MODEL_ALIASES.get(model_name, model_name)
         if resolved != model_name:
-            log(f"'{model_name}' no existe en whisper.cpp; se usa '{resolved}'.")
+            log(f"whisper.cpp 没有模型 {model_name}，将使用 {resolved}。")
 
         want_gpu = device == "gpu" or (device == "auto" and gpu_available())
 
@@ -192,8 +192,7 @@ class Backend:
 
         dtw = _dtw_context(resolved) if word_timestamps else {}
         if word_timestamps and not dtw:
-            log(f"Aviso: no hay preset de alineacion DTW para '{resolved}'; "
-                f"los tiempos por palabra seran menos precisos.")
+            log(f"提示：模型 {resolved} 缺少 DTW 对齐预设，逐词时间戳可能不够精确。")
 
         last_err = None
         for use_gpu, dev_name in attempts:
@@ -201,7 +200,7 @@ class Backend:
             if self.model is not None and self._key == key:
                 return self.active_device
             try:
-                log(f"Cargando modelo '{resolved}' en {dev_name}...")
+                log(f"正在 {dev_name.upper()} 上加载模型 {resolved}…")
                 os.makedirs(_MODELS_DIR, exist_ok=True)
                 model = Model(
                     resolved,
@@ -216,14 +215,14 @@ class Backend:
                 self.model = model
                 self._key = key
                 self.active_device = dev_name
-                log(f"Modelo listo en {dev_name.upper()} ({_perf_cores()} hilos).")
+                log(f"模型已在 {dev_name.upper()} 上就绪（{_perf_cores()} 个线程）。")
                 return dev_name
             except Exception as e:
                 last_err = e
-                log(f"No se pudo usar {dev_name}: {e}")
+                log(f"无法使用 {dev_name}：{e}")
                 continue
 
-        raise RuntimeError(f"No se pudo cargar el modelo Whisper. Ultimo error: {last_err}")
+        raise RuntimeError(f"无法加载 Whisper 模型。最后一次错误：{last_err}")
 
     def transcribe(
         self,
@@ -242,14 +241,14 @@ class Backend:
           {text, segments:[{start,end,text}], language, duration}
         """
         if self.model is None:
-            raise RuntimeError("Modelo no cargado. Llama a load() primero.")
+            raise RuntimeError("模型尚未加载。")
 
         def log(msg):
             if log_cb:
                 log_cb(msg)
 
         if progress_cb:
-            progress_cb(0.0, "Decodificando audio...")
+            progress_cb(0.0, "正在解码音频…")
         pcm = audio_pcm.decode_pcm16k(
             audio_path, cancel_check=cancel_check,
             progress_cb=(lambda f, s: progress_cb(f * 0.05, s)) if progress_cb else None,
@@ -288,7 +287,7 @@ class Backend:
         # tarea de traduccion y transcribe igual, sin avisar. Verificado con
         # large-v3 sobre el mismo audio: vad=False traduce, vad=True no.
         if vad_filter and translate:
-            log("VAD desactivado: con VAD activo whisper.cpp ignora la traduccion.")
+            log("使用 whisper.cpp 翻译时已关闭语音活动检测。")
         elif vad_filter:
             vad_path = _ensure_vad_model(log)
             if vad_path:
@@ -317,13 +316,13 @@ class Backend:
                     segment_cb(item["start"], item["end"], item["text"])
                 if progress_cb and total:
                     frac = min(0.999, max(0.05, item["end"] / total))
-                    progress_cb(frac, f"Transcribiendo... {_fmt_ts(item['end'])} / {_fmt_ts(total)}")
+                    progress_cb(frac, f"正在转录… {_fmt_ts(item['end'])} / {_fmt_ts(total)}")
             except Exception:
                 pass
 
         if progress_cb:
-            lang_txt = f"idioma: {detected}" if detected else ""
-            progress_cb(0.05, f"Transcribiendo... {lang_txt}".strip())
+            status = f"正在转录（语言：{detected}）…" if detected else "正在转录…"
+            progress_cb(0.05, status)
 
         # whisper.cpp escupe trazas de ggml/VAD por stderr en cada segmento; el
         # log util de la app va por log_cb, asi que se silencia el ruido. Los
@@ -337,7 +336,7 @@ class Backend:
             )
 
         if progress_cb:
-            progress_cb(1.0, "Transcripcion completada.")
+            progress_cb(1.0, "转录完成。")
 
         if word_timestamps:
             words = [w for w in collected if w["text"]]

@@ -31,7 +31,7 @@ def decode_pcm16k(path, cancel_check=None, progress_cb=None):
     with av.open(path) as container:
         streams = container.streams.audio
         if not streams:
-            raise RuntimeError("El archivo no tiene pista de audio.")
+            raise RuntimeError("此文件没有音轨。")
         stream = streams[0]
         stream.thread_type = "AUTO"
 
@@ -45,7 +45,7 @@ def decode_pcm16k(path, cancel_check=None, progress_cb=None):
             chunks.extend(_resampled(resampler, frame))
             if progress_cb and total and frame.pts is not None and tb:
                 pos = float(frame.pts * tb)
-                progress_cb(min(0.999, pos / total), "Decodificando audio...")
+                progress_cb(min(0.999, pos / total), "正在解码音频…")
 
         chunks.extend(_resampled(resampler, None))  # flush del resampler
 
@@ -54,7 +54,7 @@ def decode_pcm16k(path, cancel_check=None, progress_cb=None):
         # es un error, es una salida limpia con audio vacio.
         if cancelled:
             return np.zeros(0, dtype=np.float32)
-        raise RuntimeError("No se pudo decodificar audio del archivo.")
+        raise RuntimeError("无法解码此文件的音频。")
 
     pcm = np.concatenate(chunks).astype(np.float32) / 32768.0
     return pcm

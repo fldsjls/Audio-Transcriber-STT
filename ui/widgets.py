@@ -4,6 +4,14 @@ import customtkinter as ctk
 from . import theme as T
 
 
+_SOURCE_LABELS = {"audio": "音频", "video": "视频", "url": "链接", "enlace": "链接"}
+
+
+def source_label(kind):
+    """Display a media source type while keeping its stored identifier intact."""
+    return _SOURCE_LABELS.get(kind.strip().casefold(), kind) if kind else ""
+
+
 class StatusChip(ctk.CTkFrame):
     """
     Pill con un punto de color y una etiqueta: el punto es lo unico que lleva
@@ -107,7 +115,7 @@ class PreviewCard(ctk.CTkFrame):
         f = ctk.CTkFrame(self, fg_color="transparent")
         f.grid_columnconfigure(0, weight=1)
         self._hint_lbl = ctk.CTkLabel(
-            f, text="Carga una fuente para ver su informacion.",
+            f, text="请先选择音频、视频或输入链接。",
             font=T.font(12), text_color=T.TEXT_FAINT, anchor="w", justify="left")
         self._hint_lbl.grid(row=0, column=0, sticky="w", padx=T.PAD, pady=12)
         return f
@@ -115,9 +123,9 @@ class PreviewCard(ctk.CTkFrame):
     def _build_compact(self):
         f = ctk.CTkFrame(self, fg_color="transparent")
         f.grid_columnconfigure(1, weight=1)
-        # Tile de tipo (AUD/VID) en vez de un recuadro vacio grande
+        # A media label takes the place of a missing thumbnail.
         self._tile = ctk.CTkLabel(
-            f, text="AUD", width=60, height=60, fg_color=T.BG_SUBTLE,
+            f, text="音频", width=60, height=60, fg_color=T.BG_SUBTLE,
             corner_radius=T.RADIUS, text_color=T.TEXT_MUTED, font=T.mono(12, "bold"))
         self._tile.grid(row=0, column=0, rowspan=2, padx=(T.PAD, T.GAP), pady=T.PAD, sticky="nw")
         self._c_title = ctk.CTkLabel(
@@ -159,15 +167,19 @@ class PreviewCard(ctk.CTkFrame):
         frame.grid(row=0, column=0, sticky="nsew")
 
     # ---------- API publica ----------
-    def show_hint(self, msg="Carga una fuente para ver su informacion."):
+    def show_hint(self, msg="请先选择音频、视频或输入链接。"):
         self._thumb_img = None
         self._hint_lbl.configure(text=msg)
         self._switch(self._hint)
 
     def show_compact(self, *, title, kind="Audio", size_mb=None, duration=None):
-        self._tile.configure(text="VID" if kind.lower().startswith("v") else "AUD")
-        self._c_title.configure(text=title or "Sin titulo")
-        parts = [f"Archivo · {kind}"]
+        label = source_label(kind)
+        local = label in ("音频", "视频")
+        self._tile.configure(text=label if local else "链接")
+        self._c_title.configure(text=title or "未命名")
+        parts = ["本地文件", label] if local else ["链接"]
+        if not local and label and label != "链接":
+            parts.append(label)
         if size_mb:
             parts.append(f"{size_mb:.1f} MB")
         if duration:
@@ -177,14 +189,14 @@ class PreviewCard(ctk.CTkFrame):
 
     def show_full(self, *, title, uploader=None, duration=None, platform=None,
                   description=None, cover=None):
-        self.title.configure(text=title or "Sin titulo", text_color=T.TEXT)
+        self.title.configure(text=title or "未命名", text_color=T.TEXT)
         parts = []
         if uploader:
             parts.append(uploader)
         if duration:
             parts.append(_fmt_dur(duration))
         self.meta.configure(text="  ·  ".join(parts))
-        self.badge.configure(text=f" {platform} " if platform else "")
+        self.badge.configure(text=f" {source_label(platform)} " if platform else "")
         if description:
             d = " ".join(description.strip().split())
             if len(d) > 320:
@@ -196,7 +208,7 @@ class PreviewCard(ctk.CTkFrame):
             self.set_thumbnail(cover)
         else:
             self._thumb_img = None
-            self.thumb.configure(image=None, text="Sin vista previa", fg_color=T.BG_SUBTLE)
+            self.thumb.configure(image=None, text="暂无预览", fg_color=T.BG_SUBTLE)
         self._switch(self._full)
 
     def set_thumbnail(self, pil_image):

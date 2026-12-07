@@ -28,6 +28,8 @@ import os
 import re
 import sys
 
+from .video_frames import frame_at_time
+
 SHEET_COLS = 5
 SHEET_ROWS = 5
 CELL_W = 320
@@ -234,8 +236,8 @@ def apply_rotation(img, rotation):
 
 def extract_frames(path, times, rotation=None):
     """
-    Devuelve [(t, PIL.Image)] abriendo el contenedor UNA sola vez, con los
-    frames ya enderezados.
+    Devuelve [(PTS real en segundos, PIL.Image)] abriendo el contenedor UNA
+    sola vez, con los frames ya enderezados.
 
     media_meta.frame_at reabre el archivo en cada llamada, que para 50 frames
     es notablemente mas lento.
@@ -251,10 +253,10 @@ def extract_frames(path, times, rotation=None):
         v.thread_type = "AUTO"
         for t in times:
             try:
-                c.seek(max(0, int(t * 1_000_000)), any_frame=False)
-                for frame in c.decode(v):
-                    out.append((t, apply_rotation(frame.to_image(), rotation)))
-                    break
+                match = frame_at_time(c, v, t)
+                if match:
+                    actual, frame = match
+                    out.append((actual, apply_rotation(frame.to_image(), rotation)))
             except Exception:
                 continue
     return out
@@ -348,14 +350,11 @@ def build_package(video_path, result, out_dir, title=None, meta=None,
     # mandar a revisar word_timestamps en ese caso hace perder el tiempo.
     if "words" not in result:
         raise RuntimeError(
-            "El resultado no trae indice por palabra. Transcribe con "
-            "word_timestamps=True antes de exportar el paquete.")
+            "转录结果缺少逐词索引。请启用逐词时间戳后再导出视频包。")
     words = result["words"]
     if not words:
         raise RuntimeError(
-            "No se detecto habla en el audio, asi que no hay nada que indexar. "
-            "Verifica que la fuente tenga voz y que el idioma seleccionado sea "
-            "el correcto.")
+            "音频中未检测到语音。请确认媒体包含语音，并检查所选语言。")
 
     title = title or os.path.splitext(os.path.basename(video_path))[0]
     pkg = os.path.join(out_dir, slugify(title) + "-paquete")
@@ -369,16 +368,15 @@ def build_package(video_path, result, out_dir, title=None, meta=None,
              for i, w in enumerate(words)]
     segs = index_segments(result.get("segments") or [], words)
     cuts = cut_points(video_path, words) if vinfo["has_audio"] else []
-    log(f"{len(wlist)} palabras, {len(segs)} frases, {len(cuts)} puntos de corte seguros.")
+    log(f"已索引 {len(wlist)} 个词、{len(segs)} 段字幕和 {len(cuts)} 个可用剪切点。")
 
     # --- hojas de contacto ---
     sheets = []
     if vinfo["has_video"]:
         times = frame_times(segs, max_frames)
         if vinfo.get("rotation"):
-            log(f"El video declara {vinfo['rotation']}° de rotacion; "
-                f"los frames se enderezan.")
-        log(f"Extrayendo {len(times)} frames...")
+            log(f"检测到视频旋转角度为 {vinfo['rotation']}°，将校正截图方向。")
+        log(f"正在提取 {len(times)} 张截图…")
         got = extract_frames(video_path, times, rotation=vinfo.get("rotation", 0))
         per = SHEET_COLS * SHEET_ROWS
         for n in range(0, len(got), per):
@@ -391,9 +389,9 @@ def build_package(video_path, result, out_dir, title=None, meta=None,
                 "to": round(got[min(n + per, len(got)) - 1][0], 3),
                 "count": len(got[n:n + per]),
             })
-        log(f"{len(sheets)} hoja(s) de contacto.")
+        log(f"已生成 {len(sheets)} 张缩略图网格。")
     else:
-        log("La fuente no tiene pista de video: el paquete va sin frames.")
+        log("源文件没有视频轨。视频包将导出字幕和索引。")
 
     manifest = {
         "title": title,
@@ -432,7 +430,7 @@ def build_package(video_path, result, out_dir, title=None, meta=None,
     with open(os.path.join(pkg, "README.md"), "w", encoding="utf-8") as f:
         f.write(_readme(manifest))
 
-    log(f"Paquete listo: {pkg}")
+    log(f"视频包已生成：{pkg}")
     return pkg
 
 

@@ -1,7 +1,8 @@
 """Exportacion de transcripciones y resumenes: .txt / .srt / .vtt / .md / .pdf"""
-import os
 import re
 import html
+
+_HAN_TEXT = re.compile(r"[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\U00020000-\U000323af]+")
 
 
 def _ts_srt(seconds):
@@ -53,11 +54,11 @@ def save_md(path, summary_md, meta=None):
             header += f"# {title}\n\n"
         bits = []
         if meta.get("uploader"):
-            bits.append(f"**Autor:** {meta['uploader']}")
+            bits.append(f"**作者** {meta['uploader']}")
         if meta.get("platform"):
-            bits.append(f"**Fuente:** {meta['platform']}")
+            bits.append(f"**来源** {meta['platform']}")
         if meta.get("webpage_url"):
-            bits.append(f"**URL:** {meta['webpage_url']}")
+            bits.append(f"**链接** {meta['webpage_url']}")
         if bits:
             header += "  \n".join(bits) + "\n\n---\n\n"
     with open(path, "w", encoding="utf-8") as f:
@@ -81,6 +82,8 @@ def save_pdf(path, summary_md, meta=None):
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable
 
     ACCENT = colors.HexColor("#16A34A")
@@ -102,18 +105,33 @@ def save_pdf(path, summary_md, meta=None):
     st_num = ParagraphStyle("num", parent=st_body, leftIndent=18, bulletIndent=4)
 
     flow = []
+    chinese_styles = {}
+
+    def add_paragraph(text, style, **kwargs):
+        if _HAN_TEXT.search(text):
+            font = "STSong-Light"
+            if style.name not in chinese_styles:
+                if font not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(UnicodeCIDFont(font))
+                chinese_styles[style.name] = ParagraphStyle(
+                    f"{style.name}-zh", parent=style, wordWrap="CJK"
+                )
+            text = _HAN_TEXT.sub(lambda match: f'<font name="{font}">{match[0]}</font>', text)
+            style = chinese_styles[style.name]
+        flow.append(Paragraph(text, style, **kwargs))
+
     if meta:
         if meta.get("title"):
-            flow.append(Paragraph(html.escape(meta["title"], quote=False), st_title))
+            add_paragraph(html.escape(meta["title"], quote=False), st_title)
         bits = []
         if meta.get("uploader"):
-            bits.append(f"Autor: {html.escape(str(meta['uploader']), quote=False)}")
+            bits.append(f"作者 {html.escape(str(meta['uploader']), quote=False)}")
         if meta.get("platform"):
-            bits.append(f"Fuente: {html.escape(str(meta['platform']), quote=False)}")
+            bits.append(f"来源 {html.escape(str(meta['platform']), quote=False)}")
         if meta.get("webpage_url"):
-            bits.append(html.escape(str(meta["webpage_url"]), quote=False))
+            bits.append(f"链接 {html.escape(str(meta['webpage_url']), quote=False)}")
         for b in bits:
-            flow.append(Paragraph(b, st_meta))
+            add_paragraph(b, st_meta)
         flow.append(Spacer(1, 4))
         flow.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#CBD5E1")))
         flow.append(Spacer(1, 6))
@@ -124,27 +142,26 @@ def save_pdf(path, summary_md, meta=None):
             flow.append(Spacer(1, 4))
             continue
         if s.startswith("### "):
-            flow.append(Paragraph(_md_inline_to_rl(s[4:]), st_h3))
+            add_paragraph(_md_inline_to_rl(s[4:]), st_h3)
         elif s.startswith("## "):
-            flow.append(Paragraph(_md_inline_to_rl(s[3:]), st_h2))
+            add_paragraph(_md_inline_to_rl(s[3:]), st_h2)
         elif s.startswith("# "):
-            flow.append(Paragraph(_md_inline_to_rl(s[2:]), st_title))
+            add_paragraph(_md_inline_to_rl(s[2:]), st_title)
         elif s.startswith("---") and set(s) <= {"-"}:
             flow.append(Spacer(1, 4))
         else:
             mb = re.match(r"^[-*+]\s+(.*)$", s)
             mn = re.match(r"^(\d+)\.\s+(.*)$", s)
             if mb:
-                flow.append(Paragraph(_md_inline_to_rl(mb.group(1)), st_bullet, bulletText="•"))
+                add_paragraph(_md_inline_to_rl(mb.group(1)), st_bullet, bulletText="•")
             elif mn:
-                flow.append(Paragraph(_md_inline_to_rl(mn.group(2)), st_num,
-                                      bulletText=f"{mn.group(1)}."))
+                add_paragraph(_md_inline_to_rl(mn.group(2)), st_num, bulletText=f"{mn.group(1)}.")
             else:
-                flow.append(Paragraph(_md_inline_to_rl(s), st_body))
+                add_paragraph(_md_inline_to_rl(s), st_body)
 
     doc = SimpleDocTemplate(path, pagesize=A4, topMargin=1.8 * cm, bottomMargin=1.8 * cm,
                             leftMargin=2 * cm, rightMargin=2 * cm,
-                            title=(meta or {}).get("title") or "Resumen")
+                            title=(meta or {}).get("title") or "摘要")
     doc.build(flow)
     return path
 

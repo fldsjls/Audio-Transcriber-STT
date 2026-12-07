@@ -90,24 +90,7 @@ def _duration_seconds(path):
 
 def _video_frame(path):
     """Devuelve un PIL.Image de un frame representativo (~15%) o None."""
-    try:
-        import av
-        with av.open(path) as c:
-            vstreams = c.streams.video
-            if not vstreams:
-                return None
-            v = vstreams[0]
-            dur = c.duration or 0
-            if dur:
-                try:
-                    c.seek(int(dur * 0.15), any_frame=False)
-                except Exception:
-                    pass
-            for frame in c.decode(v):
-                return frame.to_image()  # PIL.Image
-    except Exception:
-        return None
-    return None
+    return frame_at(path, _duration_seconds(path) * 0.15)
 
 
 def _cover_image(path, kind):
@@ -123,24 +106,21 @@ def _cover_image(path, kind):
     return None
 
 
-def frame_at(path, seconds):
-    """Devuelve un PIL.Image del frame de video en `seconds` (o None)."""
+def frame_at_with_time(path, seconds):
+    """Devuelve (PTS real en segundos, PIL.Image) o None."""
     try:
-        import av
-        with av.open(path) as c:
-            vstreams = c.streams.video
-            if not vstreams:
-                return None
-            v = vstreams[0]
-            try:
-                c.seek(max(0, int(seconds * 1_000_000)), any_frame=False)
-            except Exception:
-                pass
-            for frame in c.decode(v):
-                return frame.to_image()
+        from .video_index import extract_frames
+
+        frames = extract_frames(path, [seconds])
+        return frames[0] if frames else None
     except Exception:
         return None
-    return None
+
+
+def frame_at(path, seconds):
+    """Devuelve un PIL.Image del frame visible en `seconds` (o None)."""
+    match = frame_at_with_time(path, seconds)
+    return match[1] if match else None
 
 
 def probe_local(path):

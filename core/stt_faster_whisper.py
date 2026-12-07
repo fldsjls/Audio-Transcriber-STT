@@ -151,7 +151,7 @@ class Backend:
             if self.model is not None and self._key == key:
                 return self.active_device
             try:
-                log(f"Cargando modelo '{model_name}' en {dev} ({compute})...")
+                log(f"正在 {dev.upper()} 上加载模型 {model_name}（{compute}）…")
                 model = WhisperModel(
                     model_name,
                     device=dev,
@@ -161,14 +161,14 @@ class Backend:
                 self.model = model
                 self._key = key
                 self.active_device = dev
-                log(f"Modelo listo en {dev.upper()} ({compute}).")
+                log(f"模型已在 {dev.upper()} 上就绪（{compute}）。")
                 return dev
             except Exception as e:
                 last_err = e
-                log(f"No se pudo usar {dev}/{compute}: {e}")
+                log(f"无法使用 {dev}/{compute}：{e}")
                 continue
 
-        raise RuntimeError(f"No se pudo cargar el modelo Whisper. Ultimo error: {last_err}")
+        raise RuntimeError(f"无法加载 Whisper 模型。最后一次错误：{last_err}")
 
     def transcribe(
         self,
@@ -187,7 +187,7 @@ class Backend:
           {text, segments:[{start,end,text}], language, duration}
         """
         if self.model is None:
-            raise RuntimeError("Modelo no cargado. Llama a load() primero.")
+            raise RuntimeError("模型尚未加载。")
 
         segments_iter, info = self.model.transcribe(
             audio_path,
@@ -205,8 +205,8 @@ class Backend:
         words = []
 
         if progress_cb:
-            lang_txt = f"idioma: {detected}" if detected else ""
-            progress_cb(0.0, f"Transcribiendo... {lang_txt}".strip())
+            status = f"正在转录（语言：{detected}）…" if detected else "正在转录…"
+            progress_cb(0.0, status)
 
         for seg in segments_iter:
             if cancel_check and cancel_check():
@@ -222,10 +222,10 @@ class Backend:
                 segment_cb(seg.start, seg.end, item["text"])
             if progress_cb and total:
                 frac = min(0.999, (seg.end or 0) / total)
-                progress_cb(frac, f"Transcribiendo... {_fmt_ts(seg.end)} / {_fmt_ts(total)}")
+                progress_cb(frac, f"正在转录… {_fmt_ts(seg.end)} / {_fmt_ts(total)}")
 
         if progress_cb:
-            progress_cb(1.0, "Transcripcion completada.")
+            progress_cb(1.0, "转录完成。")
 
         result = {
             "text": " ".join(parts).strip(),
