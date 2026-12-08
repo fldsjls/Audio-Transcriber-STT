@@ -23,6 +23,8 @@ import shutil
 import subprocess
 import tempfile
 
+from .ai_selection import model_arguments
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _HAN = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ffff"
 _HAN_CHAR = re.compile(f"[{_HAN}]")
@@ -39,7 +41,7 @@ def _resolve(engine):
     '.CMD' que subprocess NO encuentra por su nombre pelado: hay que resolver la
     ruta completa con shutil.which.
     """
-    if engine not in _RESOLVED:
+    if not _RESOLVED.get(engine):
         _RESOLVED[engine] = shutil.which(engine)
     return _RESOLVED[engine]
 
@@ -301,7 +303,7 @@ def _clean_output(text):
     return "\n".join(lines).strip()
 
 
-def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
+def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None, *, model=None):
     """
     Ejecuta una CLI en modo headless con el prompt dado y devuelve su respuesta limpia.
     Lanza RuntimeError con detalle si falla.
@@ -315,11 +317,12 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
 
     cwd = cwd or tempfile.gettempdir()
     creationflags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    model_args = model_arguments(engine, model)
 
     try:
         if engine == "claude":
             proc = subprocess.run(
-                [exe, "-p"],
+                [exe, "-p", *model_args],
                 input=prompt, capture_output=True, text=True, encoding="utf-8",
                 timeout=timeout, cwd=cwd, creationflags=creationflags,
             )
@@ -333,7 +336,7 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
             try:
                 proc = subprocess.run(
                     [exe, "exec", "--skip-git-repo-check",
-                     "--output-last-message", out_file, "-"],
+                     "--output-last-message", out_file, *model_args, "-"],
                     input=prompt, capture_output=True, text=True, encoding="utf-8",
                     timeout=timeout, cwd=cwd, creationflags=creationflags,
                 )
@@ -357,7 +360,7 @@ def run_cli(engine, prompt, timeout=600, cwd=None, cancel_check=None):
 
         elif engine == "opencode":
             proc = subprocess.run(
-                [exe, "run", prompt],
+                [exe, "run", *model_args, prompt],
                 capture_output=True, text=True, encoding="utf-8",
                 timeout=timeout, cwd=cwd, creationflags=creationflags,
             )
@@ -383,6 +386,7 @@ def summarize(
     log_cb=None,             # log_cb(msg)
     cancel_check=None,
     timeout=600,
+    *, model=None,
 ):
     """
     Genera el resumen/apuntes final (Markdown en espanol). Devuelve el string Markdown.
@@ -419,7 +423,7 @@ def summarize(
         prog(0.1, f"正在使用 {engine} 生成摘要…")
         md = run_cli(engine, single_prompt.format(texto=chunks[0]["text"], filler=_FILLER,
                                                   fidelidad=_FIDELIDAD),
-                     timeout=timeout, cancel_check=cancel_check)
+                     timeout=timeout, cancel_check=cancel_check, model=model)
         prog(1.0, "摘要已完成。")
         return md.strip()
 
@@ -435,7 +439,7 @@ def summarize(
         log(f"  第 {i+1}/{n} 段 [{rango}]")
         part = run_cli(engine, map_prompt.format(rango=rango, texto=ch["text"], filler=_FILLER,
                                                  fidelidad=_FIDELIDAD),
-                       timeout=timeout, cancel_check=cancel_check)
+                       timeout=timeout, cancel_check=cancel_check, model=model)
         partials.append(f"### Bloque {i+1} [{rango}]\n{part.strip()}")
 
     # REDUCE: ensamblar el documento final.
@@ -446,7 +450,7 @@ def summarize(
         engine,
         reduce_prompt.format(parciales="\n\n".join(partials), ejemplo_rango=ejemplo_rango,
                              fidelidad=_FIDELIDAD),
-        timeout=timeout, cancel_check=cancel_check,
+        timeout=timeout, cancel_check=cancel_check, model=model,
     )
     prog(1.0, "摘要已完成。")
     return final.strip()

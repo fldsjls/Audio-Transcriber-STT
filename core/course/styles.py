@@ -11,6 +11,7 @@ from threading import RLock
 
 import yaml
 
+from .ai_runner import run_course_ai
 from .codex_runner import run_codex
 
 
@@ -217,8 +218,8 @@ def _fresh_id(project_root, proposed):
     return candidate
 
 
-def draft_style(project_root, request, *, mode, base_id=None, model=None, cancel_check=None):
-    """Ask Codex to draft a style. The returned proposal has not been saved."""
+def draft_style(project_root, request, *, mode, base_id=None, engine="codex", model=None, cancel_check=None):
+    """Ask the selected AI for an unsaved style proposal."""
     if mode not in _STYLE_MODES or (mode != "new" and base_id is None):
         raise ValueError("请选择新建、另存或修改。另存和修改需选一个原 Skill。")
     request = _text(request, "体裁风格要求", 5000, multiline=True)
@@ -229,7 +230,7 @@ def draft_style(project_root, request, *, mode, base_id=None, model=None, cancel
         "edit": "修改原 Skill，沿用原 ID，保留未要求改变的规则。",
     }[mode]
     prompt = (
-        "设计一个中文课程笔记的体裁风格 Skill。只返回符合 schema 的 JSON。"
+        "为 AI 笔记设计中文体裁风格 Skill。只返回符合 schema 的 JSON。"
         "id 以 course-style- 开头，余下由英文字母小写、数字和连字符组成。"
         "title 为简短中文名称，description 用一句话说明适用场景。"
         "instructions 用简短 Markdown 写明讲述单元内的展开深度、信息取舍与表达方式。"
@@ -243,9 +244,13 @@ def draft_style(project_root, request, *, mode, base_id=None, model=None, cancel
         source = {key: base[key] for key in _DRAFT_SCHEMA["properties"]}
         source["theme"] = {key: value for key, value in base["theme"].items() if key in _THEME_FIELDS}
         prompt += "\n原 Skill 内容：\n" + json.dumps(source, ensure_ascii=False, indent=2)
-    data, _usage = run_codex(prompt, _DRAFT_SCHEMA, [], model=model, cancel_check=cancel_check)
-    if not isinstance(data, dict):
-        raise ValueError("Codex 未返回可用的体裁风格草稿。")
+    if engine == "codex":
+        data, _usage = run_codex(prompt, _DRAFT_SCHEMA, [], model=model, cancel_check=cancel_check)
+    else:
+        data, _usage = run_course_ai(prompt, _DRAFT_SCHEMA, [], engine=engine, model=model, cancel_check=cancel_check)
+    if (not isinstance(data, dict) or data.keys() != _DRAFT_SCHEMA["properties"].keys()
+            or not isinstance(data["theme"], dict) or data["theme"].keys() != _THEME_FIELDS):
+        raise ValueError("AI 未返回可用的体裁风格草稿。")
     style = _draft_fields({**data, "id": base["id"]} if mode == "edit" else data)
     if mode == "edit" and "map_layout" in base["theme"]:
         style["theme"]["map_layout"] = base["theme"]["map_layout"]

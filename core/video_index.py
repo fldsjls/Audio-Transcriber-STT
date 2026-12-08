@@ -28,7 +28,7 @@ import os
 import re
 import sys
 
-from .video_frames import frame_at_time
+from .video_frames import frame_at_time, primary_video_stream
 
 SHEET_COLS = 5
 SHEET_ROWS = 5
@@ -140,8 +140,8 @@ def probe_video(path):
     with av.open(path) as c:
         if c.duration:
             info["duration"] = float(c.duration) / 1_000_000.0
-        if c.streams.video:
-            v = c.streams.video[0]
+        v = primary_video_stream(c)
+        if v is not None:
             info["has_video"] = True
             rot = mov_rotation(path)
             info["rotation"] = rot
@@ -247,9 +247,9 @@ def extract_frames(path, times, rotation=None):
         rotation = mov_rotation(path)
     out = []
     with av.open(path) as c:
-        if not c.streams.video:
+        v = primary_video_stream(c)
+        if v is None:
             return out
-        v = c.streams.video[0]
         v.thread_type = "AUTO"
         for t in times:
             try:

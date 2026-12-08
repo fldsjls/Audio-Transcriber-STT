@@ -77,13 +77,15 @@ FG_MUTED   = TEXT_MUTED
 WARN       = PEND
 DANGER     = ERR
 
-_FONT_FAMILY = None   # sans, se resuelve en runtime
+_FONT_FAMILY = None
 _MONO_FAMILY = None
 
-# system-ui primero: la app corre sin red, y en macOS resuelve a SF Pro (casi
-# identica a Inter) y en Windows a Segoe.
-_SANS_CANDIDATES = ("Inter", "SF Pro Text", "SF Pro Display", "Helvetica Neue",
-                    "Segoe UI Variable Text", "Segoe UI", "Roboto", "Helvetica")
+# Prefer a face with both Chinese and Latin glyphs so controls and body text
+# have the same typography without relying on per-character font fallback.
+_SANS_CANDIDATES = (
+    "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei",
+    "WenQuanYi Micro Hei", "Inter", "SF Pro Text", "Segoe UI", "Roboto", "Helvetica",
+)
 _MONO_CANDIDATES = ("JetBrains Mono", "SF Mono", "Menlo", "Cascadia Mono",
                     "Consolas", "DejaVu Sans Mono", "Courier New")
 
@@ -101,7 +103,6 @@ def _first_installed(candidates, fallback):
 
 
 def _pick_font_family():
-    """Familia sans: Inter si esta, si no la del sistema (SF Pro / Segoe UI)."""
     global _FONT_FAMILY
     if not _FONT_FAMILY:
         _FONT_FAMILY = _first_installed(_SANS_CANDIDATES, "Helvetica")
@@ -120,13 +121,22 @@ def font(size=13, weight="normal"):
     return ctk.CTkFont(family=_pick_font_family(), size=size, weight=weight)
 
 
+def settings_font(size=12):
+    """The regular type size used by buttons, labels, and menus."""
+    return font(size)
+
+
 def mono(size=12, weight="normal"):
     """Los metadatos van en mono: alinean entre filas y se leen como datos."""
     return ctk.CTkFont(family=_pick_mono_family(), size=size, weight=weight)
 
 
 def init_appearance():
+    from tkinter.font import nametofont
+
     ctk.set_appearance_mode("light")
     ctk.set_default_color_theme("blue")   # se sobreescribe token a token
-    _pick_font_family()
+    family = _pick_font_family()
+    for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
+        nametofont(name).configure(family=family)
     _pick_mono_family()

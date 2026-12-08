@@ -99,6 +99,75 @@ class CourseNotesTests(unittest.TestCase):
             }],
         }
 
+    def test_all_99_chosen_frames_are_sent_once_to_the_selected_engine(self):
+        frame = self.timeline["frames"][0]
+        self.timeline["frames"] = [
+            {**frame, "id": f"F{index:04d}", "time": index, "start": index, "end": index + 0.5}
+            for index in range(1, 100)
+        ]
+        selected = {item["id"]: None for item in self.timeline["frames"]}
+        batches = []
+
+        def fake(prompt, schema, images, *, engine, model, **kwargs):
+            self.assertEqual((engine, model), ("claude", "sonnet"))
+            evidence = prompt.split("\n证据资料\n", 1)[1]
+            fields = schema["properties"]
+            if "units" in fields:
+                refs = re.search(r"(?m)^按顺序附图的证据 ID (.+)$", prompt)[1].split(", ")
+                self.assertEqual(len(refs), len(images))
+                self.assertLessEqual(len(images), 12)
+                self.assertLessEqual(sum(path.stat().st_size for path in images), 12 * 1024 * 1024)
+                batches.append(refs)
+                result = {"units": [_unit(ref) for ref in refs]}
+            elif "diagrams" in fields:
+                self.assertFalse(images)
+                result = _diagram("F0001")
+            else:
+                self.assertFalse(images)
+                note = _lesson("F0001")["notes"][0]
+                result = _lesson("F0001")
+                result["notes"] = [{**note, "unit_id": unit, "evidence_ids": [ref]}
+                                   for unit, ref in re.findall(r"(?m)^(U\d+) (F\d+) ", evidence)]
+            return result, {"model": "claude-sonnet-test", "input_tokens": 2}
+
+        with patch.object(notes, "run_course_ai", side_effect=fake), patch.object(notes, "run_codex") as codex:
+            result = notes.generate_course_notes(self.timeline, self.output, selected, style=_style(),
+                                                engine="claude", model="sonnet")
+        codex.assert_not_called()
+        self.assertEqual([ref for batch in batches for ref in batch], list(selected))
+        self.assertEqual([len(batch) for batch in batches], [12] * 8 + [3])
+        self.assertEqual(result["image_count"], 99)
+        self.assertEqual((result["engine"], result["model"], result["model_requested"]),
+                         ("claude", "claude-sonnet-test", "sonnet"))
+        self.assertEqual(notes.load_latest_course_result(self.output), result)
+
+    def test_attachment_byte_budget_retains_images_at_the_batch_boundary(self):
+        lines = []
+        for index, size in enumerate((6 * 1024 * 1024, 6 * 1024 * 1024, 1), 1):
+            path = self.root / f"image-{index}.png"
+            with path.open("wb") as stream:
+                stream.truncate(size)
+            ref = f"F{index:04d}"
+            lines.append(([ref], f"{ref} 00:01.000 附图 ", path))
+        self.assertEqual(notes._batches(lines), [lines[:2], lines[2:]])
+
+    def test_single_oversized_image_is_identified_before_any_ai_call(self):
+        previous = self.output / "lesson_notes.md"
+        previous.write_text("已有版本", encoding="utf-8")
+        oversized = self.root / "oversized.png"
+        for engine, limit in (("codex", 12), ("opencode", 10)):
+            with self.subTest(engine=engine):
+                with oversized.open("wb") as stream:
+                    stream.truncate(limit * 1024 * 1024 + 1)
+                with patch.object(notes, "_prepare_attachments", return_value=({"F0001": oversized}, {})), \
+                        patch.object(notes, "run_codex") as codex, patch.object(notes, "run_course_ai") as other:
+                    with self.assertRaisesRegex(ValueError, rf"F0001 00:12\.345.*{limit} MiB"):
+                        notes.generate_course_notes(self.timeline, self.output, {"F0001": None}, engine=engine)
+                codex.assert_not_called()
+                other.assert_not_called()
+        self.assertEqual(previous.read_text(encoding="utf-8"), "已有版本")
+        self.assertFalse((self.output / "results").exists())
+
     def test_single_request_uses_crop_and_publishes_references(self):
         Image.new("RGBA", (4, 4), (255, 0, 0, 0)).save(self.crop)
         frame = self.timeline["frames"][0]
@@ -140,6 +209,19 @@ class CourseNotesTests(unittest.TestCase):
         self.assertEqual(row["question"], "老师建议怎样复习？")
         self.assertEqual(row["timestamp"], "00:12.345")
         self.assertEqual(row["source"], "课程.mp4")
+
+    def test_text_only_network_note_keeps_source_url_without_attachments(self):
+        url = "https://example.com/interview?p=2"
+        self.timeline["source_ref"] = ["url", url]
+        self.timeline["title"] = "访谈"
+        self.timeline["frames"] = []
+        with patch.object(notes, "run_codex", return_value=(_lesson("S0001"), {})) as runner:
+            result = notes.generate_course_notes(self.timeline, self.output, {})
+        prompt, _, images = runner.call_args.args
+        self.assertIn("来源名称 访谈", prompt)
+        self.assertEqual(images, [])
+        self.assertEqual(result["image_count"], 0)
+        self.assertIn(url, Path(result["paths"]["csv"]).read_text(encoding="utf-8"))
 
     def test_long_material_is_bounded_and_only_attaches_an_image_once(self):
         self.timeline["segments"] = [
@@ -344,6 +426,38 @@ class CourseNotesTests(unittest.TestCase):
         self.assertNotEqual(rewritten["notes"], changed["notes"])
         self.assertEqual(Path(rewritten["paths"]["svg"]).read_bytes(), Path(changed["paths"]["svg"]).read_bytes())
 
+    def test_derivations_route_to_new_engine_and_keep_local_relayout_metadata(self):
+        def original(prompt, schema, images, **kwargs):
+            if "units" in schema["properties"]:
+                return {"units": [_unit("S0001")]}, {}
+            if "diagrams" in schema["properties"]:
+                return _diagram("S0001"), {}
+            lesson = _lesson("S0001")
+            lesson["notes"][0]["unit_id"] = "U00001"
+            return lesson, {}
+
+        with patch.object(notes, "run_codex", side_effect=original):
+            saved = notes.generate_course_notes(self.timeline, self.output, {}, model="formerly-selected", style=_style())
+        with patch.object(notes, "run_course_ai", return_value=(_diagram("S0001"), {"model": "vendor/vision"})) as run:
+            diagram = notes.regenerate_course_diagram(saved, diagram_type="fishbone", engine="opencode")
+        self.assertEqual(run.call_args.args[2], [])
+        self.assertEqual(run.call_args.kwargs["engine"], "opencode")
+        self.assertIsNone(run.call_args.kwargs["model"])
+        self.assertEqual((diagram["engine"], diagram["model"]), ("opencode", "vendor/vision"))
+
+        lesson = _lesson("S0001")
+        lesson["notes"][0]["unit_id"] = "U00001"
+        with patch.object(notes, "run_course_ai", return_value=(lesson, {"model": "claude-test"})) as run:
+            rewritten = notes.regenerate_course_genre(diagram, style=_style(), diagram_type="fishbone",
+                                                      layout="reading", engine="claude", model="sonnet")
+            changed = notes.restyle_course_notes(rewritten, layout="print")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[2], [])
+        self.assertEqual((run.call_args.kwargs["engine"], run.call_args.kwargs["model"]), ("claude", "sonnet"))
+        self.assertEqual((changed["engine"], changed["model"], changed["model_requested"]),
+                         ("claude", "claude-test", "sonnet"))
+        self.assertEqual(changed["usage"]["calls"], 0)
+
     def test_direct_fishbone_cause_and_retry_reference_validation(self):
         unit = {**_unit("S0001"), "id": "U00001", "start": 2.345, "end": 8}
         bad, good = _diagram("U00001")["diagrams"], _diagram("S0001")["diagrams"]
@@ -376,6 +490,7 @@ class CourseNotesTests(unittest.TestCase):
         metrics = {"course_id": "demo", "image_count": 0, "usage": notes._usage_summary([])}
         result = notes._write_version(results, snapshot, metrics, {}, "follow", None)
         self.assertEqual(notes.load_latest_course_result(self.output, course_id="demo"), result)
+        self.assertEqual(result["engine"], "codex")
         self.assertFalse(result["can_regenerate_diagram"])
         self.assertEqual(result["diagram_type"], "radial")
         styled = notes.restyle_course_notes(result, layout="print")

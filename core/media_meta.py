@@ -123,12 +123,12 @@ def frame_at(path, seconds):
     return match[1] if match else None
 
 
-def probe_local(path):
+def probe_local(path, *, kind=None, duration=None):
     """
     Analiza un archivo local. Devuelve:
       {title, uploader, duration, cover(PIL.Image|None), kind, size_mb}
     """
-    kind = _kind(path)
+    kind = kind or _kind(path)
     title, artist = _tag_title_artist(path)
     try:
         size_mb = os.path.getsize(path) / (1024 * 1024)
@@ -137,7 +137,7 @@ def probe_local(path):
     return {
         "title": title or os.path.basename(path),
         "uploader": artist,
-        "duration": _duration_seconds(path),
+        "duration": _duration_seconds(path) if duration is None else duration,
         "cover": _cover_image(path, kind),
         "kind": kind,
         "size_mb": size_mb,

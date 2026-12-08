@@ -12,6 +12,7 @@ Patron reutilizado de Youtube-Video-MP3-Downlaoder/youtube_downloader.py
 """
 import os
 import re
+from hashlib import sha256
 from io import BytesIO
 
 import yt_dlp
@@ -36,6 +37,7 @@ def fetch_info(url):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "playlistend": 1,
         "extract_flat": False,
     }
     ffdir = get_ffmpeg_dir()
@@ -46,8 +48,10 @@ def fetch_info(url):
         info = ydl.extract_info(url, download=False)
 
     # Si es playlist y llega con 'entries', tomamos el primer video.
-    if info.get("entries"):
-        info = info["entries"][0]
+    if info and info.get("entries") is not None:
+        info = next(iter(info["entries"]), None)
+    if not info:
+        raise ValueError("链接没有可用的媒体条目。")
 
     return {
         "title": info.get("title") or "未命名",
@@ -78,16 +82,17 @@ def load_thumbnail_image(url, size=(320, 180)):
         return None
 
 
-def download_audio(url, out_dir, progress_cb=None):
+def download_audio(url, out_dir, progress_cb=None, *, on_format=None):
     """
     Descarga el mejor audio de la URL en out_dir. Devuelve la ruta del archivo final.
 
     progress_cb(fraction: float|None, status: str) se llama durante la descarga.
+    on_format(format_id: str|None) recibe el formato nativo de la pista guardada.
     No se aplica postprocesado ffmpeg: se guarda el contenedor de audio nativo
     (m4a/webm/opus...) que PyAV decodifica directamente.
     """
     os.makedirs(out_dir, exist_ok=True)
-    captured = {"path": None}
+    captured = {"path": None, "format_id": None}
 
     def hook(d):
         status = d.get("status")
@@ -102,12 +107,19 @@ def download_audio(url, out_dir, progress_cb=None):
                 progress_cb(frac, f"正在下载音频… {progress}".rstrip())
         elif status == "finished":
             captured["path"] = d.get("filename")
+            captured["format_id"] = (d.get("info_dict") or {}).get("format_id")
             if progress_cb:
                 progress_cb(1.0, "音频下载完成，正在处理…")
 
+    name = "%(title).80s.%(ext)s"
+    if on_format:
+        # Generic extractor IDs can be just a filename. The URL digest keeps such sources separate.
+        source = sha256(url.split("#", 1)[0].encode("utf-8")).hexdigest()[:16]
+        name = f"%(title).54s.[{source}-%(extractor_key).18s-%(id).24s-%(format_id).24s].%(ext)s"
+
     ydl_opts = {
         "format": "bestaudio/best",
-        "outtmpl": os.path.join(out_dir, "%(title).80s.%(ext)s"),
+        "outtmpl": os.path.join(out_dir, name),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -130,4 +142,16 @@ def download_audio(url, out_dir, progress_cb=None):
             path = None
     if not path or not os.path.exists(path):
         raise RuntimeError("找不到已下载的音频文件。")
+    if on_format:
+        exact_id = captured["format_id"] if path == captured["path"] else None
+        if exact_id is None:
+            destination = os.path.normcase(os.path.abspath(path))
+            for item in info.get("requested_downloads") or ():
+                actual_path = item.get("filepath")
+                if actual_path and os.path.normcase(os.path.abspath(actual_path)) == destination:
+                    exact_id = item.get("format_id")
+                    break
+        if exact_id is None:
+            exact_id = info.get("format_id")
+        on_format(str(exact_id) if exact_id is not None else None)
     return path

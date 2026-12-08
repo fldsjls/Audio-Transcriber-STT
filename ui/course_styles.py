@@ -11,6 +11,7 @@ import webbrowser
 import customtkinter as ctk
 
 from . import theme as T
+from .overflow import OverflowText
 from .widgets import danger_button, ghost_button, option_menu, primary_button
 
 
@@ -27,11 +28,9 @@ def style_labels(styles):
     }
 
 
-def style_menu(parent, labels, variable, font, *, width, command=None):
-    menu = option_menu(parent, list(labels) or [_NO_STYLES], variable, width=width,
-                       height=32, command=command, dynamic_resizing=False)
-    menu.configure(font=font, dropdown_font=font)
-    return menu
+def style_menu(parent, labels, variable, *, width, command=None):
+    return option_menu(parent, list(labels) or [_NO_STYLES], variable, width=width,
+                       height=32, command=command)
 
 
 def open_in_browser(path):
@@ -49,7 +48,7 @@ def _style_source(style):
 
 
 class CourseStyleDialog(ctk.CTkToplevel):
-    def __init__(self, parent, project_root, style_id, font, *, on_draft, on_cancel, on_saved):
+    def __init__(self, parent, project_root, style_id, *, on_draft, on_cancel, on_saved):
         super().__init__(parent)
         self.title("管理体裁风格")
         self.geometry("670x570")
@@ -62,7 +61,6 @@ class CourseStyleDialog(ctk.CTkToplevel):
         self._on_draft = on_draft
         self._on_cancel = on_cancel
         self._on_saved = on_saved
-        self._font = font
         self._busy = False
         self._pending = False
         self._base = None
@@ -76,15 +74,15 @@ class CourseStyleDialog(ctk.CTkToplevel):
         self._refresh_styles(style_id)
         self._sync_controls()
 
-    def _label(self, parent, text, *, tone=T.TEXT_MUTED):
-        return ctk.CTkLabel(parent, text=text, text_color=tone, font=self._font(12),
-                            anchor="w", justify="left")
+    def _label(self, parent, text, *, tone=T.TEXT_MUTED, **kwargs):
+        return ctk.CTkLabel(parent, text=text, text_color=tone, font=T.font(12),
+                            anchor="w", justify="left", **kwargs)
 
     def _textbox(self, parent, *, height):
         return ctk.CTkTextbox(parent, height=height, fg_color=T.BG, text_color=T.TEXT,
-                              font=self._font(12), wrap="char", border_width=1,
+                              font=T.font(12), wrap="char", border_width=1,
                               border_color=T.BORDER, corner_radius=T.RADIUS,
-                              scrollbar_button_color=T.BORDER, scrollbar_button_hover_color=T.BORDER_HOV)
+                              activate_scrollbars=False)
 
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
@@ -92,8 +90,8 @@ class CourseStyleDialog(ctk.CTkToplevel):
         self._mode = tk.StringVar(master=self, value="以现有 Skill 另存")
         modes = ctk.CTkSegmentedButton(
             self, values=list(_MODES), variable=self._mode, command=self._reset_draft,
-            font=self._font(12), fg_color=T.BG_SUBTLE, selected_color=T.BG_CARD,
-            selected_hover_color=T.BORDER, unselected_color=T.BG,
+            font=T.font(12), fg_color=T.BG_SUBTLE, selected_color=T.BG,
+            selected_hover_color=T.BG, unselected_color=T.BG_SUBTLE,
             unselected_hover_color=T.BG_CARD, text_color=T.TEXT,
         )
         modes.grid(row=0, column=0, sticky="ew", padx=T.PAD, pady=(T.PAD, T.GAP))
@@ -104,11 +102,9 @@ class CourseStyleDialog(ctk.CTkToplevel):
         controls.grid_columnconfigure(1, weight=1)
         self._label(controls, "基于 Skill").grid(row=0, column=0, padx=(0, 8))
         self._base_name = tk.StringVar(master=self)
-        self._base_menu = style_menu(controls, [], self._base_name, self._font(12),
-                                     width=270, command=self._reset_draft)
+        self._base_menu = style_menu(controls, [], self._base_name, width=270, command=self._reset_draft)
         self._base_menu.grid(row=0, column=1, sticky="ew")
-        self._restore = ghost_button(controls, "恢复上一版", self._restore_style,
-                                     height=32, width=86, font=self._font(12))
+        self._restore = ghost_button(controls, "恢复上一版", self._restore_style, height=32, width=86)
         self._restore.grid(row=0, column=2, padx=(8, 0))
 
         self._label(self, "体裁风格要求").grid(row=2, column=0, sticky="w", padx=T.PAD)
@@ -124,28 +120,20 @@ class CourseStyleDialog(ctk.CTkToplevel):
         self._diff.grid(row=1, column=0, sticky="nsew", pady=(3, 0))
         self._diff.configure(state="disabled")
 
-        self._status = self._label(self, "", tone=T.TEXT_MUTED)
+        self._status = self._label(self, "", width=1, height=20)
         self._status.grid(row=5, column=0, sticky="ew", padx=T.PAD, pady=(4, 0))
-        self.bind("<Configure>", self._wrap_status)
+        self._status_text = OverflowText(self._status)
         actions = ctk.CTkFrame(self, fg_color="transparent")
         actions.grid(row=6, column=0, sticky="ew", padx=T.PAD, pady=(4, T.PAD))
         actions.grid_columnconfigure(2, weight=1)
-        self._preview = ghost_button(actions, "预览版式", self._show_preview,
-                                     height=34, width=80, font=self._font(12))
+        self._preview = ghost_button(actions, "预览版式", self._show_preview, height=34, width=80)
         self._preview.grid(row=0, column=0, padx=(0, 6))
-        self._discard = ghost_button(actions, "放弃草稿", self._reset_draft,
-                                     height=34, width=80, font=self._font(12))
+        self._discard = ghost_button(actions, "放弃草稿", self._reset_draft, height=34, width=80)
         self._discard.grid(row=0, column=1, padx=(0, 6))
-        self._cancel = danger_button(actions, "取消起草", self._on_cancel,
-                                     height=34, width=80, font=self._font(12))
+        self._cancel = danger_button(actions, "取消起草", self._on_cancel, height=34, width=80)
         self._cancel.grid(row=0, column=3, padx=(0, 6))
-        self._submit = primary_button(actions, "起草 Skill", self._submit_action,
-                                       height=34, width=90, font=self._font(13, "bold"))
+        self._submit = primary_button(actions, "起草 Skill", self._submit_action, height=34, width=90)
         self._submit.grid(row=0, column=4)
-
-    def _wrap_status(self, event):
-        if event.widget is self:
-            self._status.configure(wraplength=max(240, int(event.width / self._get_window_scaling()) - 36))
 
     def _refresh_styles(self, selected_id):
         from core.course.styles import list_styles
@@ -166,7 +154,8 @@ class CourseStyleDialog(ctk.CTkToplevel):
         return self._styles.get(self._labels.get(self._base_name.get()))
 
     def _show_status(self, message, color=T.TEXT_MUTED):
-        self._status.configure(text=message, text_color=color)
+        self._status.configure(text_color=color)
+        self._status_text.set(message)
 
     def _show_diff(self, text):
         self._diff.configure(state="normal")

@@ -21,16 +21,16 @@ def render_transcript(ctk_textbox, segments, on_ts_click):
     Pinta la transcripcion con timestamps clicables. `on_ts_click(seconds)` se llama
     al hacer click en un `[mm:ss]`.
     """
-    fam = T._pick_font_family()
     tw = ctk_textbox._textbox
     tw._ts_segments = segments  # para el handler
 
     ctk_textbox.configure(state="normal")
     tw.delete("1.0", "end")
     # El timestamp es un dato: mono y gris. Es clicable, asi que se subraya.
-    tw.tag_configure("ts", foreground=T.TEXT_MUTED, font=(T._pick_mono_family(), 11),
+    timestamp_font = ctk_textbox._apply_font_scaling(T.mono(11))
+    tw.tag_configure("ts", foreground=T.TEXT_MUTED, font=timestamp_font,
                      underline=True)
-    tw.tag_configure("body", font=(fam, 12), foreground=T.TEXT)
+    tw.tag_configure("body", foreground=T.TEXT)
 
     for seg in segments:
         # El subrayado va solo sobre el [mm:ss]; los espacios de separacion van
@@ -63,26 +63,49 @@ def render_transcript(ctk_textbox, segments, on_ts_click):
 
 
 class SearchController:
-    """Resalta coincidencias en un CTkTextbox y navega entre ellas."""
+    """Keep search highlights and navigation in sync with the rendered text."""
 
-    def __init__(self, ctk_textbox):
-        self.ctk = ctk_textbox
+    def __init__(self, ctk_textbox, on_change=None):
         self.tw = ctk_textbox._textbox
+        self.query = ""
         self.matches = []
         self.idx = -1
-        # Resaltar una coincidencia SI informa, por eso lleva color.
+        self._dirty = False
+        self._on_change = on_change
         self.tw.tag_configure("search", background=T.HL_BG, foreground=T.TEXT)
         self.tw.tag_configure("search_cur", background=T.HL_CUR_BG, foreground=T.TEXT)
+        self.tw.edit_modified(False)
+        self.tw.bind("<<Modified>>", self._content_changed, add="+")
+
+    def _content_changed(self, _event):
+        if not self.tw.edit_modified():
+            return
+        self._dirty = True
+        self.tw.edit_modified(False)
+        if self._on_change is not None:
+            self._on_change()
+
+    def needs_refresh(self, query):
+        return self.query != (query or "").strip() or self._dirty or self.tw.edit_modified()
 
     def clear(self):
         self.tw.tag_remove("search", "1.0", "end")
         self.tw.tag_remove("search_cur", "1.0", "end")
+        self.query = ""
         self.matches = []
         self.idx = -1
+        self._dirty = False
+        self.tw.edit_modified(False)
 
-    def search(self, query):
-        self.clear()
+    def search(self, query, *, preserve=False, backwards=False, reveal=True):
         query = (query or "").strip()
+        previous = None
+        if preserve and query == self.query and self.matches:
+            # Tk moves tags with their text when an edit shifts an existing hit.
+            span = tuple(map(str, self.tw.tag_ranges("search_cur")))
+            previous = span if len(span) == 2 else self.matches[self.idx]
+        self.clear()
+        self.query = query
         if not query:
             return 0
         start = "1.0"
@@ -90,13 +113,16 @@ class SearchController:
             pos = self.tw.search(query, start, stopindex="end", nocase=True)
             if not pos:
                 break
-            end = f"{pos}+{len(query)}c"
+            end = self.tw.index(f"{pos}+{len(query)}c")
             self.tw.tag_add("search", pos, end)
             self.matches.append((pos, end))
             start = end
         if self.matches:
-            self.idx = 0
-            self._focus()
+            if previous in self.matches:
+                self.idx = self.matches.index(previous)
+            else:
+                self.idx = len(self.matches) - 1 if backwards else 0
+            self._focus(reveal=reveal)
         return len(self.matches)
 
     def next(self):
@@ -112,9 +138,14 @@ class SearchController:
     def current(self):
         return (self.idx + 1) if self.matches else 0
 
-    def _focus(self):
+    def reveal_current(self):
+        if self.matches:
+            self.tw.see(self.matches[self.idx][0])
+
+    def _focus(self, *, reveal=True):
         self.tw.tag_remove("search_cur", "1.0", "end")
         pos, end = self.matches[self.idx]
         self.tw.tag_add("search_cur", pos, end)
         self.tw.tag_raise("search_cur")
-        self.tw.see(pos)
+        if reveal:
+            self.reveal_current()

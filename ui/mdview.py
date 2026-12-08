@@ -22,6 +22,7 @@ def _strip_inline_markers(text):
 def render_markdown(ctk_textbox, md):
     """Renderiza `md` (string Markdown) dentro del CTkTextbox con formato."""
     fam = T._pick_font_family()
+    scaled_font = ctk_textbox._apply_font_scaling
     tw = ctk_textbox._textbox  # tkinter.Text subyacente
 
     ctk_textbox.configure(state="normal")
@@ -29,13 +30,13 @@ def render_markdown(ctk_textbox, md):
 
     # Definir tags (idempotente).
     # Jerarquia por tamano y peso, no por color: el color queda libre para estado.
-    tw.tag_configure("h1", font=(fam, 20, "bold"), foreground=T.TEXT, spacing1=16, spacing3=8)
-    tw.tag_configure("h2", font=(fam, 15, "bold"), foreground=T.TEXT, spacing1=16, spacing3=6)
-    tw.tag_configure("h3", font=(fam, 13, "bold"), foreground=T.TEXT, spacing1=10, spacing3=4)
-    tw.tag_configure("body", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=4, lmargin2=4)
-    tw.tag_configure("bullet", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=36)
-    tw.tag_configure("num", font=(fam, 12), foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=38)
-    tw.tag_configure("bold", font=(fam, 12, "bold"), foreground=T.TEXT)
+    tw.tag_configure("h1", font=scaled_font((fam, 20, "bold")), foreground=T.TEXT, spacing1=16, spacing3=8)
+    tw.tag_configure("h2", font=scaled_font((fam, 15, "bold")), foreground=T.TEXT, spacing1=16, spacing3=6)
+    tw.tag_configure("h3", font=scaled_font((fam, 13, "bold")), foreground=T.TEXT, spacing1=10, spacing3=4)
+    tw.tag_configure("body", foreground=T.TEXT, spacing3=3, lmargin1=4, lmargin2=4)
+    tw.tag_configure("bullet", foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=36)
+    tw.tag_configure("num", foreground=T.TEXT, spacing3=3, lmargin1=20, lmargin2=38)
+    tw.tag_configure("bold", font=scaled_font((fam, 12, "bold")), foreground=T.TEXT)
     tw.tag_configure("accent", foreground=T.TEXT_FAINT)
     tw.tag_raise("bold")  # la negrita gana sobre el font del parrafo
 

@@ -255,7 +255,7 @@ def render_lesson_html(title, lesson, times, frame_paths, style, layout="follow"
     refs = []
     for ref, time in sorted(times.items(), key=lambda pair: (pair[1], pair[0])):
         image = frame_paths.get(ref)
-        figure = (f'<img src="{quote(image)}" alt="{timestamp(time)} 课程截图" loading="lazy">'
+        figure = (f'<img src="{quote(image)}" alt="{timestamp(time)} 证据截图" loading="lazy">'
                   if image else "")
         text = f'<p>{escape(excerpts[ref])}</p>' if excerpts.get(ref) else ""
         refs.append(f'<li id="{_anchor(ref)}"><span>{escape(ref)} · {timestamp(time)}</span>{text}{figure}</li>')
@@ -293,10 +293,10 @@ img {{ display:block; width:auto; max-width:100%; max-height:60vh; margin:.5em 0
   article,details,img {{ break-inside:avoid; }} a {{ color:inherit; }} }}
 </style></head><body><main>
 <header><h1>{escape(title)}</h1><p>{escape(style['title'])}</p></header>
-<nav aria-label="课程目录"><a href="#notes">详细笔记</a><a href="#map">摘要导图</a><a href="#points">重点</a><a href="#questions">自测</a><a href="#evidence">证据</a></nav>
+<nav aria-label="笔记目录"><a href="#notes">详细笔记</a><a href="#map">摘要导图</a><a href="#points">重点</a><a href="#questions">自测</a><a href="#evidence">证据</a></nav>
 <section id="notes"><h2>详细笔记</h2>{notes}</section>
 <section id="map"><h2>{map_heading}</h2><div class="map">{map_svg}</div></section>
-<section id="points"><h2>考试与复习重点</h2><ul>{points}</ul></section>
+<section id="points"><h2>内容重点</h2><ul>{points}</ul></section>
 <section id="questions"><h2>自测题</h2>{questions}</section>
 <section id="evidence"><h2>证据索引</h2><ul class="evidence">{"".join(refs)}</ul></section>
 </main></body></html>

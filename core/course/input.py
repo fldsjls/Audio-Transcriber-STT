@@ -1,14 +1,14 @@
-"""Source identity and subtitle I/O for a local course."""
+"""Source identities and subtitle I/O for the note workspace."""
 
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
 from core.exporters import save_srt
+from core.subtitles import read_embedded_transcript, validate_segments
 
 
 _STAMP = r"(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})"
@@ -18,8 +18,8 @@ _TIMING = re.compile(rf"{_STAMP}\s+-->\s+{_STAMP}(?:\s+.*)?")
 def source_identity(path):
     path = Path(path).resolve(strict=True)
     stat = path.stat()
-    if not path.is_file() or path.suffix.lower() != ".mp4":
-        raise ValueError("请选择本地 MP4 视频。")
+    if not path.is_file():
+        raise ValueError("请选择本地音视频文件。")
     return {"path": os.path.normcase(str(path)), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
@@ -30,29 +30,15 @@ def course_directory(output_root, path):
     return Path(output_root) / "courses" / f"{name}-{suffix}"
 
 
+def network_course_directory(output_root, source_key):
+    """Keep a network source's workspace stable across titles and formats."""
+    suffix = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:24]
+    return Path(output_root) / "courses" / f"network-{suffix}"
+
+
 def _seconds(fields):
     hour, minute, second, millis = map(int, fields)
     return hour * 3600 + minute * 60 + second + millis / 1000
-
-
-def validate_segments(segments, duration=0):
-    """Allow overlapping cues, keeping their original order and timing."""
-    checked = []
-    previous = -1.0
-    for index, segment in enumerate(segments, 1):
-        start, end = float(segment["start"]), float(segment["end"])
-        body = segment["text"].strip()
-        if not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end and body):
-            raise ValueError(f"第 {index} 条字幕的时间或文字无效。")
-        if start < previous:
-            raise ValueError(f"第 {index} 条字幕的时间早于前一条。")
-        if duration and end > duration + 0.5:
-            raise ValueError(f"第 {index} 条字幕超出视频时长，请核对字幕和视频是否对应。")
-        checked.append({"start": start, "end": end, "text": body})
-        previous = start
-    if not checked:
-        raise ValueError("未找到可用字幕。")
-    return checked
 
 
 def read_srt(path, duration=0):
@@ -69,6 +55,13 @@ def read_srt(path, duration=0):
         segments.append({"start": _seconds(fields[:4]), "end": _seconds(fields[4:]),
                          "text": "\n".join(lines[1:])})
     return validate_segments(segments, duration)
+
+
+def read_embedded_subtitles(path, duration=0, *, cancel_check=None):
+    """Read one usable text subtitle track, preferring Chinese for the course."""
+    transcript = read_embedded_transcript(path, language="zh", duration=duration,
+                                         cancel_check=cancel_check, prefer_language=True)
+    return transcript["segments"] if transcript is not None else None
 
 
 def load_subtitles(directory, identity, duration=0):

@@ -1,4 +1,4 @@
-"""Prepare, review and search timestamped evidence from a local course video."""
+"""Prepare, review and search timestamped text and visual media evidence."""
 
 import hashlib
 import importlib.util
@@ -6,17 +6,19 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 
-from ..video_frames import frames_at_times, playback_origin, presentation_time, seek_before
+from ..video_frames import frames_at_times, playback_origin, presentation_time, primary_video_stream, seek_before
 from ..video_index import apply_rotation, mov_rotation
 from .input import source_identity
 
@@ -64,23 +66,35 @@ def _cancel(cancel_check):
         raise RuntimeError("课程准备已取消。")
 
 
-def load_cached_timeline(video_path, output_dir):
-    """Return a usable timeline for the same source file, or None."""
+def load_cached_timeline(media_path, output_dir, *, source_stamp=None):
+    """Return a usable video or text-only timeline for the same source and asset."""
     output = Path(output_dir).resolve()
     try:
         with (output / "timeline.json").open(encoding="utf-8") as handle:
             data = json.load(handle)
         if data["version"] != TIMELINE_VERSION or not isinstance(data["cache_key"], str):
             return None
-        if data["source_stamp"] != source_identity(video_path):
+        media = Path(media_path).resolve(strict=True)
+        asset = source_identity(media)
+        stamp = asset if source_stamp is None else source_stamp
+        if (data["source_stamp"] != stamp or data.get("asset_stamp", data["source_stamp"]) != asset
+                or Path(data["source"]) != media):
             return None
         if not isinstance(data["segments"], list) or not isinstance(data["chapters"], list):
             return None
-        if not data["frames"] or not isinstance(data["recommended_frame_ids"], list):
+        if not isinstance(data["frames"], list) or not isinstance(data["recommended_frame_ids"], list):
             return None
         if data["ocr_status"] not in ("ready", "partial", "unavailable"):
             return None
         if not math.isfinite(data["duration"]) or data["duration"] <= 0:
+            return None
+        media_kind = data.get("media_kind", "video")
+        if media_kind == "audio":
+            if not data["segments"] or data["frames"] or data["chapters"] or data["recommended_frame_ids"]:
+                return None
+            if _normalize_segments(data["segments"]) != data["segments"]:
+                return None
+        elif media_kind != "video" or not data["frames"]:
             return None
         for frame in data["frames"]:
             image = (output / frame["path"]).resolve()
@@ -112,9 +126,9 @@ def _scan(video, notify, cancel_check):
     observations = []
     keyframes = []
     with av.open(str(video)) as container:
-        if not container.streams.video:
-            raise ValueError("所选 MP4 不包含视频轨道。")
-        stream = container.streams.video[0]
+        stream = primary_video_stream(container)
+        if stream is None:
+            raise ValueError("所选文件不包含可用的视频轨道。")
         stream.thread_type = "AUTO"
         origin = playback_origin(container, stream)
         duration = (container.duration or 0) / 1_000_000
@@ -256,7 +270,9 @@ def _capture_frames(video, intervals, keyframes, segments, stage, relative_dir, 
     previous_signature = None
     previous_text = ""
     with av.open(str(video)) as container:
-        stream = container.streams.video[0]
+        stream = primary_video_stream(container)
+        if stream is None:
+            raise ValueError("所选文件不包含可用的视频轨道。")
         stream.thread_type = "AUTO"
         requested = (start for start, _, _ in intervals)
         decoded_frames = _decode_candidates(container, stream, requested, keyframes)
@@ -349,8 +365,63 @@ def _recommended(frames, segments, ocr_status):
     return [frame["id"] for frame in sorted(picked, key=lambda frame: frame["time"])]
 
 
-def prepare_course(video_path, segments, output_dir, *, progress_cb=None, cancel_check=None):
-    """Build versioned screenshot evidence or reuse a validated matching cache."""
+def _write_timeline(path, data):
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
+        handle.write("\n")
+
+
+def publish_timeline_stage(staging_dir, output_dir, *, subtitle_directory=None):
+    """Install staged evidence, publishing the timeline after its dependent files."""
+    stage = Path(staging_dir)
+    output = Path(output_dir).resolve()
+    frame_folders = stage / "frames"
+    moved_frames = []
+    previous_subtitles = []
+    try:
+        if frame_folders.is_dir():
+            frame_root = output / "frames"
+            frame_root.mkdir(exist_ok=True)
+            if not frame_root.resolve().is_relative_to(output):
+                raise ValueError("课程截图目录必须位于课程输出目录内。")
+            for folder in frame_folders.iterdir():
+                target = frame_root / folder.name
+                if target.exists():
+                    raise FileExistsError(f"截图目录已存在：{target.name}")
+                os.rename(folder, target)
+                moved_frames.append(target)
+        if subtitle_directory is not None:
+            directory = Path(subtitle_directory).resolve()
+            if not directory.is_relative_to(output):
+                raise ValueError("课程字幕目录必须位于课程输出目录内。")
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in ("course-subtitles.json", "transcript.srt"):
+                source = stage / "subtitles" / name
+                if not source.is_file():
+                    continue
+                target = directory / name
+                backup = stage / f"previous-{name}" if target.is_file() else None
+                if backup is not None:
+                    shutil.copy2(target, backup)
+                os.replace(source, target)
+                previous_subtitles.append((target, backup))
+        staged_timeline = stage / "timeline.json"
+        if staged_timeline.is_file():
+            os.replace(staged_timeline, output / "timeline.json")
+    except (OSError, ValueError):
+        for target, backup in reversed(previous_subtitles):
+            if backup is None:
+                target.unlink(missing_ok=True)
+            else:
+                os.replace(backup, target)
+        for folder in moved_frames:
+            shutil.rmtree(folder)
+        raise
+
+
+def prepare_course(video_path, segments, output_dir, *, source_stamp=None, source_ref=None, title=None,
+                   progress_cb=None, cancel_check=None, staging_dir=None):
+    """Build screenshot evidence, or reuse a validated cache before staging new files."""
     def notify(fraction, message):
         if progress_cb:
             progress_cb(fraction, message)
@@ -358,51 +429,98 @@ def prepare_course(video_path, segments, output_dir, *, progress_cb=None, cancel
     _cancel(cancel_check)
     video = Path(video_path).resolve(strict=True)
     output = Path(output_dir).resolve()
-    source = source_identity(video)
+    asset = source_identity(video)
+    source = asset if source_stamp is None else source_stamp
     cues = _normalize_segments(segments)
     ocr_version = _ocr_version()
     key = _signature([TIMELINE_VERSION, source, cues, ocr_version])
-    cached = load_cached_timeline(video, output)
+    cached = load_cached_timeline(video, output, source_stamp=source_stamp)
     if cached and cached["cache_key"] == key and cached["ocr_status"] != "partial":
-        notify(1, "已复用课程时间线。")
+        notify(1, "已复用证据时间线。")
         return cached
 
     duration, observations, keyframes = _scan(video, notify, cancel_check)
     if cues and max(segment["end"] for segment in cues) > duration + 2:
-        raise ValueError("字幕时间明显超过视频长度，请核对 MP4 与 SRT。")
+        raise ValueError("文字时间范围超过视频时长，请核对音视频来源。")
     intervals = _candidate_intervals(_scene_times(observations, duration), duration)
     video_id = _signature(source)[:16]
     output.mkdir(parents=True, exist_ok=True)
     relative_dir = f"frames/{key[:12]}-{uuid4().hex[:8]}"
-    with tempfile.TemporaryDirectory(prefix=".timeline-", dir=output) as temporary:
+    staging = (tempfile.TemporaryDirectory(prefix=".timeline-", dir=output)
+               if staging_dir is None else nullcontext(staging_dir))
+    with staging as temporary:
         stage = Path(temporary)
-        stage_frames = stage / "frames"
-        stage_frames.mkdir()
+        stage_frames = stage / relative_dir
+        stage_frames.mkdir(parents=True)
         frames, ocr_status = _capture_frames(video, intervals, keyframes, cues, stage_frames, relative_dir,
                                              ocr_version, notify, cancel_check)
         _cancel(cancel_check)
         if not frames:
             raise ValueError("没有可供预览的关键帧。")
-        if source != source_identity(video):
-            raise RuntimeError("视频在处理时发生变化，请重新准备课程。")
+        if asset != source_identity(video):
+            raise RuntimeError("视频在处理时发生变化，请重新准备证据。")
         data = {
             "version": TIMELINE_VERSION, "cache_key": key, "source_stamp": source,
-            "source": str(video), "course_id": video_id, "title": video.stem,
+            "asset_stamp": asset, "source": str(video), "media_kind": "video",
+            "source_ref": list(source_ref) if source_ref else ["video", str(video)],
+            "course_id": video_id, "title": title or video.stem,
             "duration": duration, "ocr_status": ocr_status, "segments": cues, "frames": frames,
             "chapters": _chapters(frames, duration),
             "recommended_frame_ids": _recommended(frames, cues, ocr_status),
         }
-        staged_timeline = stage / "timeline.json"
-        with staged_timeline.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
-            handle.write("\n")
-        frame_root = output / "frames"
-        frame_root.mkdir(exist_ok=True)
-        if not frame_root.resolve().is_relative_to(output):
-            raise ValueError("课程截图目录必须位于课程输出目录内。")
-        os.replace(stage_frames, output / relative_dir)
-        os.replace(staged_timeline, output / "timeline.json")
-    notify(1, "课程证据已准备好。")
+        _write_timeline(stage / "timeline.json", data)
+        _cancel(cancel_check)
+        if staging_dir is None:
+            publish_timeline_stage(stage, output)
+    notify(1, "视频证据已准备好。" if staging_dir is None else "正在核对视频证据…")
+    return data
+
+
+def prepare_text_course(media_path, segments, output_dir, *, duration=0, source_stamp=None,
+                        source_ref=None, title=None, progress_cb=None, cancel_check=None, staging_dir=None):
+    """Build timed text for audio and media without usable frames."""
+    _cancel(cancel_check)
+    media = Path(media_path).resolve(strict=True)
+    asset = source_identity(media)
+    source = asset if source_stamp is None else source_stamp
+    cues = _normalize_segments(segments)
+    if not cues:
+        raise ValueError("没有可用于笔记的转录文字。")
+    duration = float(duration or 0)
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError("音频时长无效。")
+    duration = max(duration, max(cue["end"] for cue in cues))
+    if not duration:
+        raise ValueError("没有可定位的转录文字。")
+    output = Path(output_dir).resolve()
+    key = _signature([TIMELINE_VERSION, "audio", source, duration, cues])
+    cached = load_cached_timeline(media, output, source_stamp=source_stamp)
+    if cached and cached["cache_key"] == key:
+        if progress_cb:
+            progress_cb(1, "已复用文字证据。")
+        return cached
+
+    data = {
+        "version": TIMELINE_VERSION, "cache_key": key, "source_stamp": source,
+        "asset_stamp": asset, "source": str(media), "media_kind": "audio",
+        "source_ref": list(source_ref) if source_ref else ["audio", str(media)],
+        "course_id": _signature(source)[:16], "title": title or media.stem,
+        "duration": duration, "ocr_status": "unavailable", "segments": cues, "frames": [],
+        "chapters": [], "recommended_frame_ids": [],
+    }
+    output.mkdir(parents=True, exist_ok=True)
+    staging = (tempfile.TemporaryDirectory(prefix=".timeline-", dir=output)
+               if staging_dir is None else nullcontext(staging_dir))
+    with staging as temporary:
+        staged_timeline = Path(temporary) / "timeline.json"
+        _write_timeline(staged_timeline, data)
+        _cancel(cancel_check)
+        if asset != source_identity(media):
+            raise RuntimeError("媒体在处理时发生变化，请重新准备证据。")
+        if staging_dir is None:
+            publish_timeline_stage(temporary, output)
+    if progress_cb:
+        progress_cb(1, "文字证据已准备好。" if staging_dir is None else "正在核对文字证据…")
     return data
 
 

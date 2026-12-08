@@ -3,6 +3,15 @@
 from math import floor
 
 
+_ATTACHED_PICTURE = 0x0400  # AV_DISPOSITION_ATTACHED_PIC
+
+
+def primary_video_stream(container):
+    """Return the first playable video track, skipping embedded cover artwork."""
+    return next((stream for stream in container.streams.video
+                 if not ((getattr(stream, "disposition", 0) or 0) & _ATTACHED_PICTURE)), None)
+
+
 def playback_origin(container, stream):
     """Absolute timestamp represented by playback time zero, in seconds."""
     if container.start_time is not None:

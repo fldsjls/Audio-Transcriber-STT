@@ -95,7 +95,7 @@ def _parse(out, expected_idx):
 
 
 def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
-                       log_cb=None, cancel_check=None, timeout=600):
+                       log_cb=None, cancel_check=None, timeout=600, *, model=None):
     """
     Traduce el texto de cada segmento conservando start/end. Devuelve una lista
     nueva de segmentos; los que no se hayan podido traducir quedan como estaban.
@@ -126,13 +126,13 @@ def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
         prog(b / total, f"正在翻译为{idioma}… 第 {b + 1}/{total} 批（{rango}）")
 
         # Se numera con el indice global +1 para poder mapear de vuelta directo.
-        lineas = "\n".join(f"{i + 1}|{(s.get('text') or '').strip()}" for i, s in batch)
+        lineas = "\n".join(f"{i + 1}|{' '.join((s.get('text') or '').strip().splitlines())}" for i, s in batch)
         expected = {i + 1 for i, _ in batch}
         prompt = _PROMPT.format(idioma=_PROMPT_LANG_NAMES.get(target_lang, target_lang), n=len(batch), lineas=lineas)
 
         try:
             got = _parse(run_cli(engine, prompt, timeout=timeout,
-                                 cancel_check=cancel_check), expected)
+                                 cancel_check=cancel_check, model=model), expected)
         except RuntimeError:
             raise
         except Exception as e:
@@ -159,7 +159,7 @@ def translate_segments(segments, target_lang, engine="claude", progress_cb=None,
     return out
 
 
-def translate_markdown(md, target_lang, engine="claude", cancel_check=None, timeout=600):
+def translate_markdown(md, target_lang, engine="claude", cancel_check=None, timeout=600, *, model=None):
     """Traduce un documento Markdown conservando su estructura y los [mm:ss]."""
     if not (md or "").strip():
         return md
@@ -167,7 +167,7 @@ def translate_markdown(md, target_lang, engine="claude", cancel_check=None, time
     partes = _split_md(md)
     return "\n\n".join(
         run_cli(engine, _MD_PROMPT.format(idioma=idioma, texto=p),
-                timeout=timeout, cancel_check=cancel_check).strip()
+                timeout=timeout, cancel_check=cancel_check, model=model).strip()
         for p in partes
     )
 

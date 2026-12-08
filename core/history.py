@@ -8,6 +8,7 @@ Estructura:
       meta.json                # metadata del trabajo
       transcript.txt           # texto plano
       segments.json            # [{start,end,text}] para timestamps/srt/recarga
+      original-segments.json   # texto original (si se conservó aparte)
       summary.md               # resumen (si hay)
       cover.png                # miniatura (si hay)
 """
@@ -50,7 +51,7 @@ def cover_path(job_id):
     return p if os.path.isfile(p) else None
 
 
-def save_job(meta, segments, text, summary_md=None, cover=None):
+def save_job(meta, segments, text, summary_md=None, cover=None, *, original_segments=None):
     """
     Guarda un trabajo. `meta` es un dict (title, kind, platform, uploader, duration,
     source, model, language, engine, detail...). Devuelve el id generado.
@@ -71,6 +72,9 @@ def save_job(meta, segments, text, summary_md=None, cover=None):
         f.write((text or "").strip() + "\n")
     with open(os.path.join(d, "segments.json"), "w", encoding="utf-8") as f:
         json.dump(segments or [], f, ensure_ascii=False)
+    if original_segments is not None:
+        with open(os.path.join(d, "original-segments.json"), "w", encoding="utf-8") as f:
+            json.dump(original_segments, f, ensure_ascii=False)
     if summary_md:
         with open(os.path.join(d, "summary.md"), "w", encoding="utf-8") as f:
             f.write(summary_md.strip() + "\n")
@@ -107,7 +111,7 @@ def display_title(title):
 
 
 def load_job(job_id):
-    """Devuelve {meta, segments, text, summary_md, cover_path} o None."""
+    """Read a saved job, including the unmodified original transcript when recorded."""
     d = job_dir(job_id)
     if not os.path.isdir(d):
         return None
@@ -121,6 +125,14 @@ def load_job(job_id):
             segments = json.load(f)
     except (OSError, json.JSONDecodeError):
         segments = []
+    original_segments = None
+    try:
+        with open(os.path.join(d, "original-segments.json"), "r", encoding="utf-8") as f:
+            original = json.load(f)
+        if isinstance(original, list):
+            original_segments = original
+    except (OSError, ValueError):
+        pass
     text = ""
     try:
         with open(os.path.join(d, "transcript.txt"), "r", encoding="utf-8") as f:
@@ -138,6 +150,7 @@ def load_job(job_id):
     return {
         "meta": meta,
         "segments": segments,
+        "original_segments": original_segments,
         "text": text,
         "summary_md": summary_md,
         "cover_path": cover_path(job_id),

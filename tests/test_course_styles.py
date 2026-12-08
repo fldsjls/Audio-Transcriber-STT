@@ -69,6 +69,19 @@ class CourseStylesTests(unittest.TestCase):
         self.assertTrue((folder / "SKILL.md").is_file())
         self.assertEqual(styles.list_styles(self.root)[-1], saved)
 
+    def test_draft_routes_to_selected_engine_and_rejects_invalid_schema(self):
+        responses = [(_proposal(), {}), (_proposal(unexpected="text"), {})]
+        with patch.object(styles, "run_course_ai", side_effect=responses) as runner, \
+                patch.object(styles, "run_codex") as codex:
+            draft = styles.draft_style(self.root, "强调内容出处", mode="new", engine="opencode", model="vendor/model")
+            with self.assertRaisesRegex(ValueError, "可用的体裁风格草稿"):
+                styles.draft_style(self.root, "强调内容出处", mode="new", engine="opencode", model="vendor/model")
+        self.assertEqual(draft["title"], "来源注释笔记")
+        self.assertEqual(runner.call_args.args[2], [])
+        self.assertEqual(runner.call_args.kwargs, {"engine": "opencode", "model": "vendor/model", "cancel_check": None})
+        codex.assert_not_called()
+        self.assertFalse((self.library / draft["id"]).exists())
+
     def test_cancelled_authoring_never_publishes_a_skill(self):
         before = styles.list_styles(self.root)
         with patch.object(styles, "run_codex", side_effect=InterruptedError):
